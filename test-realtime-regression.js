@@ -108,7 +108,7 @@ chain = chain.then(function () {
     vm.runInContext('var CURRENT_SHOP_ID = "shop_A"; var CURRENT_DEVICE_ID = "dev1";' +
         'var memoryCache = {}; var _suppressRealtime = 0;', s);
     vm.runInContext(
-        'function saveToLocal(c, it){ globalThis.__saved.push(JSON.parse(JSON.stringify(it))); return Promise.resolve(); }\n' +
+        'function saveToLocal(c, it){ globalThis.__saved.push(JSON.parse(JSON.stringify(it))); globalThis.__notified.push({type:"changed",collection:c,item:it}); return Promise.resolve(); }\n' +
         'function _notifyLocal(c, e){ globalThis.__notified.push(e); }\n', s);
     s.__saved = saved; s.__notified = notified;
     vm.runInContext(ex(dbSrc, 'patchTable'), s);

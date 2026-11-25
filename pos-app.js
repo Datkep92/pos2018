@@ -300,7 +300,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (typeof renderTables === 'function') renderTables();
                 if (currentTab === 'customers' && typeof renderCustomerList === 'function') renderCustomerList();
                 if (typeof updateRecentToast === 'function') updateRecentToast();
-                if (typeof startTableTimer === 'function') startTableTimer();
+                // FIX: không gọi startTableTimer() ở đây. renderTables() ở trên đã tự bật timer
+                // đúng điều kiện (chỉ khi currentTab === 'tables'), gọi thêm ở đây làm timer
+                // chạy ngay cả khi đang ở tab khác.
             });
         }
         
@@ -428,7 +430,7 @@ function loadData() {
     var menuCatFromCache = (typeof DB.getMemoryCache === 'function') ? DB.getMemoryCache('menu_categories') : null;
     var customersFromCache = _syncDone ? ((typeof DB.getMemoryCache === 'function') ? DB.getMemoryCache('customers') : null) : null;
     var ingredientsFromCache = (typeof DB.getMemoryCache === 'function') ? DB.getMemoryCache('ingredients') : null;
-    var tablesFromCache = (typeof DB.getMemoryCache === 'function') ? DB.getMemoryCache('tables') : null;
+    var tablesFromCache = _syncDone ? ((typeof DB.getMemoryCache === 'function') ? DB.getMemoryCache('tables') : null) : null;
     
     // Nếu memoryCache có đủ menu + customers -> dùng luôn, không cần đợi IndexedDB
     if (menuFromCache && customersFromCache) {
@@ -1084,13 +1086,13 @@ function openBottomSheet(modalId) {
 }
 
 // FIX: Đóng modal khi click ra ngoài - dùng window.closeModal thay vì closeModal local
-document.querySelectorAll('.modal').forEach(function(modal) {
+var _modalEls = document.querySelectorAll('.modal'); for (var _modalIdx = 0; _modalIdx < _modalEls.length; _modalIdx++) { (function(modal) {
     modal.addEventListener('click', function(e) {
         if (e.target === modal) {
             window.closeModal(modal.id);
         }
     });
-});
+})(_modalEls[_modalIdx]); }
 
 // ========== SESSION STORAGE CACHE (Tối ưu tốc độ F5) ==========
 // OPTIMIZE: Lưu menuItems, customers, cachedTables vào sessionStorage
@@ -1652,8 +1654,9 @@ function _takeawayCreateNewTable() {
         showToast('✅ Đã tạo bàn "' + tableName + '" và gửi ' + items.length + ' món', 'success');
         _takeawayCart = [];
         _renderTakeawayCart();
-        // Chuyển sang tab bàn để xem
-        switchTab('tables');
+        // FIX: chỉ tự chuyển sang tab Bàn nếu người dùng vẫn đang ở tab Mang đi;
+        // không giật sang tab Bàn nếu đã sang tab khác lúc DB.create còn chờ.
+        if (currentTab === 'takeaway') switchTab('tables');
     }).catch(function(err) {
         showToast('❌ Lỗi tạo bàn: ' + (err.message || err), 'error');
     });

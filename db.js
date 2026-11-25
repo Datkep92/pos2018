@@ -368,9 +368,7 @@
                     copy.updatedAt = Date.now();
                     copy.updatedBy = CURRENT_DEVICE_ID;
                 }
-                saveToLocal('tables', copy).then(function () {
-                    _notifyLocal('tables', { type: 'changed', item: copy, collection: 'tables' });
-                }).catch(function () { /* IndexedDB lỗi thì realtime vẫn đồng bộ */ });
+                saveToLocal('tables', copy).catch(function () { /* IndexedDB lỗi thì realtime vẫn đồng bộ */ });
             }
             return { ok: true, table: table, reason: '' };
         }).catch(function (err) {
@@ -525,10 +523,7 @@
                 copy.id = String(copy.id || tableId);
                 copy.updatedAt = Date.now();
                 copy.updatedBy = CURRENT_DEVICE_ID;
-                return saveToLocal('tables', copy).then(function () {
-                    _notifyLocal('tables', { type: 'added', item: copy, collection: 'tables' });
-                    return true;
-                });
+                return saveToLocal('tables', copy).then(function () { return true; });
             }
             return false;
         }).catch(function (err) {
@@ -1818,6 +1813,9 @@
     }
     
     // Sync Queue (simplified)
+
+
+
     function addToSyncQueue(action, collection, data, targetId) {
         // Gộp thay đổi cùng một bản ghi, nhưng PHẢI giữ dữ liệu mới nhất.
         //
@@ -1831,8 +1829,9 @@
         //
         // CHỈ gộp với mục cùng SHOP. Mục của shop khác giữ nguyên, không đụng.
         var existing = syncQueue.filter(function(q) {
-            return q.targetId === targetId && q.action === action &&
-                   q.status === 'pending' && _queueBelongsToCurrentShop(q);
+            return q.targetId === targetId && q.collection === collection &&
+                   q.action === action && q.status === 'pending' &&
+                   _queueBelongsToCurrentShop(q);
         })[0];
         if (existing) {
             existing.data = data;
@@ -1855,8 +1854,9 @@
         // đổi mới. Gộp vào một mục là xong.
         if (action === 'update') {
             var pendingCreate = syncQueue.filter(function(q) {
-                return q.targetId === targetId && q.action === 'create' &&
-                       q.status === 'pending' && _queueBelongsToCurrentShop(q);
+                return q.targetId === targetId && q.collection === collection &&
+                       q.action === 'create' && q.status === 'pending' &&
+                       _queueBelongsToCurrentShop(q);
             })[0];
             if (pendingCreate) {
                 pendingCreate.data = data;
@@ -1876,12 +1876,13 @@
         //   'remove-wins'  -> bỏ thay đổi mới, giữ lệnh xoá, ghi nhận xung đột
         //   'newest-wins'  -> bỏ lệnh xoá, giữ thay đổi mới
         var pendingRemove = syncQueue.filter(function(q) {
-            return q.targetId === targetId && q.action === 'remove' &&
-                   q.status === 'pending' && _queueBelongsToCurrentShop(q);
+            return q.targetId === targetId && q.collection === collection &&
+                   (q.action === 'delete' || q.action === 'remove') && q.status === 'pending' &&
+                   _queueBelongsToCurrentShop(q);
         })[0];
-        if (pendingRemove && action !== 'remove') {
+        if (pendingRemove && action !== 'delete' && action !== 'remove') {
             if (policy.onDeleteConflict === 'remove-wins') {
-                _recordSyncConflict(collection, targetId, 'remove', action, data,
+                _recordSyncConflict(collection, targetId, 'delete', action, data,
                     'Bản ghi đang chờ xoá, thay đổi mới bị bỏ theo quy tắc remove-wins');
                 return pendingRemove.id;   // không tạo mục mới
             }
@@ -1889,23 +1890,24 @@
             var idxRm = syncQueue.indexOf(pendingRemove);
             if (idxRm !== -1) syncQueue.splice(idxRm, 1);
             deleteFromLocal('sync_queue', pendingRemove.id);
-            _recordSyncConflict(collection, targetId, action, 'remove', null,
+            _recordSyncConflict(collection, targetId, action, pendingRemove.action, null,
                 'Có sửa sau khi đã yêu cầu xoá, lệnh xoá bị bỏ theo quy tắc newest-wins');
         }
 
         // ---- Trường hợp 3: yêu cầu XOÁ mà bản ghi đang chờ tạo/sửa ----
         // Xoá là chặn cuối cùng: bỏ phần tạo/sửa đang chờ rồi mới xoá.
-        if (action === 'remove') {
+        if (action === 'delete' || action === 'remove') {
             var pendingOther = syncQueue.filter(function(q) {
-                return q.targetId === targetId && q.action !== 'remove' &&
-                       q.status === 'pending' && _queueBelongsToCurrentShop(q);
+                return q.targetId === targetId && q.collection === collection &&
+                       q.action !== 'delete' && q.action !== 'remove' && q.status === 'pending' &&
+                       _queueBelongsToCurrentShop(q);
             });
             for (var pi = 0; pi < pendingOther.length; pi++) {
                 var po = pendingOther[pi];
                 var ix = syncQueue.indexOf(po);
                 if (ix !== -1) syncQueue.splice(ix, 1);
                 deleteFromLocal('sync_queue', po.id);
-                _recordSyncConflict(collection, targetId, 'remove', po.action, po.data,
+                _recordSyncConflict(collection, targetId, 'delete', po.action, po.data,
                     'Bản ghi bị xoá trước khi thay đổi đó kịp gửi lên');
             }
         }
@@ -2085,7 +2087,7 @@
         var ref = _getDb().ref(CURRENT_SHOP_ID + '/' + collection);
         var metaRef = _getDb().ref(CURRENT_SHOP_ID + '/_meta/' + collection + '/maxVersion');
         
-        if (action === 'delete') {
+        if (action === 'delete' || action === 'remove') {
             var batchData = {};
             for (var i = 0; i < items.length; i++) {
                 batchData[items[i].targetId] = null;
@@ -2166,7 +2168,7 @@
         var ref = _getDb().ref(CURRENT_SHOP_ID + '/' + item.collection + '/' + item.targetId);
         var metaRef = _getDb().ref(CURRENT_SHOP_ID + '/_meta/' + item.collection + '/maxVersion');
         
-        if (item.action === 'delete') return ref.remove();
+        if (item.action === 'delete' || item.action === 'remove') return ref.remove();
         
         return metaRef.transaction(function(currentMax) {
             return (currentMax || 0) + 1;
@@ -2789,6 +2791,13 @@
             };
             handlers.onRemoved = function(snapshot) {
                 var key = snapshot.key;
+                // Bản còn chờ gửi thì GIỮ lại: máy khác xoá trên Firebase
+                // không được làm mất thay đổi chưa đồng bộ của máy này.
+                var unsynced = _getUnsyncedKeys(collection);
+                if (unsynced[String(key)]) {
+                    console.log('[Listener] Giữ ' + collection + '/' + key + ': còn bản chưa gửi');
+                    return;
+                }
                 deleteFromLocal(collection, key).then(emitUpdate);
             };
             ref.on('child_added', handlers.onAdded);

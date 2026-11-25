@@ -200,7 +200,7 @@ var tests = [
     // ---- manager-detail.js: test hồi quy cho cache/nợ/nhãn/prepayment ----
     chain = chain.then(function () {
         group('MANAGER-DETAIL: CACHE THEO QUAN');
-        var mdSrc = fs.readFileSync(path.join("/private/var/mobile/Documents/wiki.qaq.apelin/Projects/Pos2018", '.', 'manager-detail.js'), 'utf8');
+        var mdSrc = fs.readFileSync(path.join("/private/var/mobile/Documents/wiki.qaq.apelin/Projects/Pos2018", '.', 'js.min', 'manager-detail.min.js'), 'utf8');
         var MD_SHOP = 'shop1';
         var MD_DB = [];
         var MD_RANGE = [];
@@ -259,7 +259,7 @@ var tests = [
 
     chain = chain.then(function () {
         group('MANAGER-DETAIL: NO AM/DUONG VA NHAN KY');
-        var mdSrc = fs.readFileSync(path.join("/private/var/mobile/Documents/wiki.qaq.apelin/Projects/Pos2018", '.', 'manager-detail.js'), 'utf8');
+        var mdSrc = fs.readFileSync(path.join("/private/var/mobile/Documents/wiki.qaq.apelin/Projects/Pos2018", '.', 'js.min', 'manager-detail.min.js'), 'utf8');
         var sbM = {
             console: { log: function () { }, warn: function () { }, error: function () { } },
             Date: Date, Math: Math, JSON: JSON, String: String, Array: Array, Number: Number,

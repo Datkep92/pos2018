@@ -380,6 +380,23 @@ function _renderRecentAddsHtml(recentAdds) {
     return html;
 }
 
+// FIX BẢO MẬT: id bàn được nhúng vào chuỗi JS trong attribute onclick.
+// escapeJsString xử lý ngữ cảnh JS (nháy đơn, \, <, >, newline), escapeHtml xử lý
+// ngữ cảnh attribute HTML sau khi JS escape -> không thoát được khỏi onclick.
+function _tableIdForInline(id) {
+    var js = (typeof escapeJsString === 'function')
+        ? escapeJsString(id)
+        : String(id === null || id === undefined ? '' : id)
+            .replace(/\\/g, '\\\\')
+            .replace(/'/g, "\\'")
+            .replace(/"/g, '\\"')
+            .replace(/\n/g, '\\n')
+            .replace(/\r/g, '\\r')
+            .replace(/</g, '\\x3C')
+            .replace(/>/g, '\\x3E');
+    return escapeHtml(js);
+}
+
 function createTableCard(table) {
     var itemCount = 0;
     if (table.items) {
@@ -419,12 +436,12 @@ function createTableCard(table) {
     var hasItems = itemCount > 0;
     
     actionBtnsHtml +=
-        '<span class="table-act-btn table-act-add" onclick="event.stopPropagation(); openAddMenuForTable(\'' + table.id + '\')" title="Thêm món">➕</span>';
+        '<span class="table-act-btn table-act-add" onclick="event.stopPropagation(); openAddMenuForTable(\'' + _tableIdForInline(table.id) + '\')" title="Thêm món">➕</span>';
     if (hasItems) {
         actionBtnsHtml +=
-            '<span class="table-act-btn table-act-print" onclick="event.stopPropagation(); doPrintThermal(\'' + table.id + '\')" title="In hóa đơn nhiệt">🖨️</span>' +
-            '<span class="table-act-btn table-act-cash" onclick="event.stopPropagation(); paymentAtTable(\'' + table.id + '\',\'cash\')" title="Tiền mặt">💵 TM</span>' +
-            '<span class="table-act-btn table-act-transfer" onclick="event.stopPropagation(); paymentAtTable(\'' + table.id + '\',\'transfer\')" title="Chuyển khoản">💳 CK</span>';
+            '<span class="table-act-btn table-act-print" onclick="event.stopPropagation(); doPrintThermal(\'' + _tableIdForInline(table.id) + '\')" title="In hóa đơn nhiệt">🖨️</span>' +
+            '<span class="table-act-btn table-act-cash" onclick="event.stopPropagation(); paymentAtTable(\'' + _tableIdForInline(table.id) + '\',\'cash\')" title="Tiền mặt">💵 TM</span>' +
+            '<span class="table-act-btn table-act-transfer" onclick="event.stopPropagation(); paymentAtTable(\'' + _tableIdForInline(table.id) + '\',\'transfer\')" title="Chuyển khoản">💳 CK</span>';
     }
     
     // Bọc trong table-act-row nếu có action buttons
@@ -436,7 +453,7 @@ function createTableCard(table) {
     
     div.innerHTML =
         '<div class="table-header">' +
-            '<span class="table-name" onclick="event.stopPropagation(); showCustomerSelectorForTable(\'' + table.id + '\')" style="cursor:pointer;">' + displayName + (isLocked ? ' 🔒' : '') + '</span>' +
+            '<span class="table-name" onclick="event.stopPropagation(); showCustomerSelectorForTable(\'' + _tableIdForInline(table.id) + '\')" style="cursor:pointer;">' + displayName + (isLocked ? ' 🔒' : '') + '</span>' +
             '<span class="table-time">' + (isLocked ? '🔒 ' : '⏱️ ') + timeDisplay + '</span>' +
         '</div>' +
         '<div class="table-stats">' +
@@ -527,12 +544,12 @@ function updateTableCard(card, table) {
         
         // Luôn hiện nút Thêm món, kể cả bàn đã khoá (khớp với createTableCard).
         newActionBtns +=
-            '<span class="table-act-btn table-act-add" onclick="event.stopPropagation(); openAddMenuForTable(\'' + table.id + '\')" title="Thêm món">➕</span>';
+            '<span class="table-act-btn table-act-add" onclick="event.stopPropagation(); openAddMenuForTable(\'' + _tableIdForInline(table.id) + '\')" title="Thêm món">➕</span>';
         if (hasItems) {
             newActionBtns +=
-                '<span class="table-act-btn table-act-print" onclick="event.stopPropagation(); doPrintThermal(\'' + table.id + '\')" title="In hóa đơn nhiệt">🖨️</span>' +
-                '<span class="table-act-btn table-act-cash" onclick="event.stopPropagation(); paymentAtTable(\'' + table.id + '\',\'cash\')" title="Tiền mặt">💵 TM</span>' +
-                '<span class="table-act-btn table-act-transfer" onclick="event.stopPropagation(); paymentAtTable(\'' + table.id + '\',\'transfer\')" title="Chuyển khoản">💳 CK</span>';
+                '<span class="table-act-btn table-act-print" onclick="event.stopPropagation(); doPrintThermal(\'' + _tableIdForInline(table.id) + '\')" title="In hóa đơn nhiệt">🖨️</span>' +
+                '<span class="table-act-btn table-act-cash" onclick="event.stopPropagation(); paymentAtTable(\'' + _tableIdForInline(table.id) + '\',\'cash\')" title="Tiền mặt">💵 TM</span>' +
+                '<span class="table-act-btn table-act-transfer" onclick="event.stopPropagation(); paymentAtTable(\'' + _tableIdForInline(table.id) + '\',\'transfer\')" title="Chuyển khoản">💳 CK</span>';
         }
         
         if (newActionBtns) {
@@ -652,21 +669,24 @@ function updateTablesDiff(newTables) {
     var existingCards = grid.querySelectorAll('.table-card:not(.table-create-btn)');
     
     // FIX ĐỒNG BỘ: gỡ ngay các bàn đã bị xóa thật sự ở thiết bị khác.
-    // Nguồn tin cậy là sự kiện 'removed' từ Firebase (đã ghi nhận ở trên, kể cả khi lúc đó
-    // đang ở tab khác), nên xử lý TRƯỚC lớp bảo vệ chống đọc thiếu của IndexedDB bên dưới.
+    // Nguồn tin cậy LÀ sự kiện 'removed' (ghi nhận ở handler bên dưới, kể cả khi đang ở tab khác).
+    // KHÔNG dùng danh sách đọc được để xóa marker: cache/IndexedDB có thể còn trả id cũ
+    // -> thẻ đã xóa tự dựng lại. Marker chỉ mất khi có event added/changed thật, mới hơn mốc xóa.
     var _trackedRemoved = Object.keys(_tablesRemovedIds);
     if (_trackedRemoved.length > 0) {
-        var _incomingIds = {};
-        for (var _ai = 0; _ai < activeTables.length; _ai++) _incomingIds[String(activeTables[_ai].id)] = true;
+        var _cardRemoved = false;
         for (var _ri = 0; _ri < _trackedRemoved.length; _ri++) {
             var _rid = _trackedRemoved[_ri];
-            if (_incomingIds[_rid]) { delete _tablesRemovedIds[_rid]; continue; }
-            var _rcard = grid.querySelector('.table-card[data-id="' + _rid + '"]');
-            if (_rcard && _rcard.parentNode) _rcard.remove();
+            for (var _ci = 0; _ci < existingCards.length; _ci++) {
+                if (String(existingCards[_ci].getAttribute('data-id')) === _rid) {
+                    existingCards[_ci].remove();
+                    _cardRemoved = true;
+                    break;
+                }
+            }
             delete _tableVersionCache[_rid];
-            delete _tablesRemovedIds[_rid];
         }
-        _tableCardCacheDirty = true;
+        if (_cardRemoved) _tableCardCacheDirty = true;
         existingCards = grid.querySelectorAll('.table-card:not(.table-create-btn)');
     }
     
@@ -728,6 +748,9 @@ function updateTablesDiff(newTables) {
     for (var i = 0; i < activeTables.length; i++) {
         var table = activeTables[i];
         var tid = String(table.id);
+        // Bàn có marker 'removed' chưa được event added/changed mới hơn xác nhận thì
+        // danh sách đọc được (có thể là cache cũ) KHÔNG được dựng lại thẻ.
+        if (Object.prototype.hasOwnProperty.call(_tablesRemovedIds, tid) && _tablesRemovedIds[tid]) continue;
         var existingCard = existingIds[tid];
         if (existingCard) {
             // P2: Chỉ update nếu _version thay đổi (tránh update không cần thiết)
@@ -932,8 +955,20 @@ function initRealtime() {
         if (!item) { _markManagerViewDirty(); return; }
         // FIX ĐỒNG BỘ: ghi nhận bàn bị xóa ở thiết bị khác TRƯỚC khi lọc theo tab.
         // Trước đây thoát sớm khi không ở tab Bàn -> thẻ bàn cũ nằm lại trên màn hình.
-        if (event.type === 'removed') _tablesRemovedIds[String(item.id)] = true;
-        else delete _tablesRemovedIds[String(item.id)];
+        // Marker lưu MỐC XÓA để phân biệt 'changed' gửi trễ (dữ liệu cũ) với bàn tạo lại cùng id.
+        var _evKey = String(item.id);
+        var _evTime = Number(event.timestamp) || Date.now();
+        if (event.type === 'removed') {
+            _tablesRemovedIds[_evKey] = _evTime;
+        } else if (event.type === 'added') {
+            // Tạo lại cùng id: event added là bằng chứng chắc chắn -> bỏ marker.
+            delete _tablesRemovedIds[_evKey];
+        } else if (event.type === 'changed') {
+            // Chỉ bỏ marker khi bản cập nhật MỚI HƠN mốc xóa; 'changed' trễ thì giữ marker.
+            var _removedAt = Number(_tablesRemovedIds[_evKey]);
+            if (!isFinite(_removedAt) || _evTime > _removedAt) delete _tablesRemovedIds[_evKey];
+        }
+        // Các loại event khác không được xóa marker.
         if (currentTab !== 'tables') { _markManagerViewDirty(); return; }
         var grid = document.getElementById('tablesGrid');
         if (!grid) { _markManagerViewDirty(); return; }
@@ -963,8 +998,9 @@ function initRealtime() {
                 _tableVersionCache[evId] = newVersion;
             }
         } else if (event.type === 'removed') {
+            // Giữ marker: updateTablesDiff dùng nó để chặn cache/IndexedDB dựng lại thẻ cũ.
+            // Marker chỉ mất khi có event added/changed thật, mới hơn mốc xóa (xem ở trên).
             delete _tableVersionCache[evId];
-            delete _tablesRemovedIds[evId];
             // FIX: bàn bị xóa ở máy khác mà modal chi tiết đang mở -> modal đứng
             // yên với dữ liệu cũ, mọi nút bấm im lặng không làm gì. Đóng modal luôn.
             if (currentTableDetailId && String(currentTableDetailId) === evId) {

@@ -189,7 +189,7 @@ function getTableLockInfo(table) {
 }
 
 // ========== YÊU CẦU MẬT KHẨU ==========
-function requirePassword(action, callback) {
+function requirePassword(action, callback, onDenied) {
     // NÂNG CẤP: Admin không cần nhập mật khẩu
     if (DB.isAdmin()) {
         callback();
@@ -198,6 +198,7 @@ function requirePassword(action, callback) {
     
     // NÂNG CẤP: Staff không được phép, hiển thị thông báo liên hệ quản lý
     showToast('👑 Vui lòng liên hệ quản lý để ' + action, 'warning');
+    if (typeof onDenied === 'function') onDenied();
 }
 
 // ========== LOG XÓA VÀO FIREBASE ==========
@@ -337,7 +338,7 @@ function deleteTableItem(tableId, itemIndex) {
         if (typeof isDayClosed === 'function' && isDayClosed()) {
             requirePassword('xóa món ' + itemName + ' (đã chốt ngày hôm nay)', function() {
                 doDeleteTableItem(table, itemIndex, removedItem);
-            });
+            }, function() { _releaseDelItemLock(tableId, itemIndex); });
             return;
         }
 
@@ -345,20 +346,25 @@ function deleteTableItem(tableId, itemIndex) {
         if (isTableLocked(table)) {
             requirePassword('xóa món ' + itemName + ' (bàn đang bị khóa)', function() {
                 doDeleteTableItem(table, itemIndex, removedItem);
-            });
+            }, function() { _releaseDelItemLock(tableId, itemIndex); });
         } else {
             doDeleteTableItem(table, itemIndex, removedItem);
         }
+    })['catch'](function(err) {
+        _releaseDelItemLock(tableId, itemIndex);
+        console.error('[TABLE] Lỗi đọc bàn khi xoá món:', err);
+        showToast('❌ Lỗi xoá món: ' + (err.message || err), 'error');
     });
 }
 
 function doDeleteTableItem(table, itemIndex, removedItem) {
     // 1. Hoàn nguyên nguyên liệu.
     // CHỈ hoàn nếu bàn thật sự đã bị trừ kho (order.js set ingredientsDeducted khi
-    // tạo/thêm món vào bàn). Bàn chưa từng bị trừ mà vẫn hoàn -> tồn kho tăng ảo.
-    var restorePromise = (table.ingredientsDeducted === true)
-        ? restoreIngredients([removedItem])
-        : Promise.resolve();
+    // tạo/thêm món vào bàn), và CHỈ sau khi xoá món thành công.
+    var shouldRestore = table.ingredientsDeducted === true;
+    var restoreAfterWrite = function () {
+        return shouldRestore ? restoreIngredients([removedItem]) : Promise.resolve();
+    };
 
     // ===== XOÁ MÓN AN TOÀN ĐA THIẾT BỊ =====
     //
@@ -385,9 +391,7 @@ function doDeleteTableItem(table, itemIndex, removedItem) {
 
     var writePromise;
     if (typeof DB.removeItemsFromTable === 'function') {
-        writePromise = restorePromise.then(function () {
-            return DB.removeItemsFromTable(String(table.id), removedMatch);
-        }).then(function (res) {
+        writePromise = DB.removeItemsFromTable(String(table.id), removedMatch).then(function (res) {
             if (!res.ok) throw new Error(res.reason || 'Không xoá được món');
             // Cập nhật bản cache của máy này theo kết quả server
             if (res.table && res.table.items) {
@@ -395,9 +399,11 @@ function doDeleteTableItem(table, itemIndex, removedItem) {
                 table.total = res.table.total;
             }
             return DB.update('tables', String(table.id), { recentAdds: [] });
+        }).then(function () {
+            return restoreAfterWrite();
         });
     } else {
-        writePromise = restorePromise.then(function() {
+        writePromise = Promise.resolve().then(function() {
             // 2. Xóa món khỏi mảng items
             table.items.splice(itemIndex, 1);
 
@@ -414,6 +420,8 @@ function doDeleteTableItem(table, itemIndex, removedItem) {
                 total: newTotal,
                 recentAdds: []
             });
+        }).then(function () {
+            return restoreAfterWrite();
         });
     }
 
@@ -439,9 +447,9 @@ function doDeleteTableItem(table, itemIndex, removedItem) {
         // 6. Cập nhật UI
         showToast('🗑️ Đã xóa ' + removedItem.name + ' x' + removedItem.qty, 'success');
         showTableDetail(table.id);
-        _releaseDelItemLock(tableId, itemIndex);
+        _releaseDelItemLock(String(table.id), itemIndex);
     }).catch(function(err) {
-        _releaseDelItemLock(tableId, itemIndex);
+        _releaseDelItemLock(String(table.id), itemIndex);
         console.error('[TABLE] Lỗi xoá món:', err);
         showToast('❌ Lỗi xoá món: ' + (err.message || err), 'error');
     });
@@ -877,7 +885,7 @@ function _finishTablePayment(tableId, method, serverTable, localTable) {
         
         if (_useCreditApproved && customerId) {
             for (var i = 0; i < customers.length; i++) {
-                if (customers[i].id === customerId) {
+                if (String(customers[i].id) === String(customerId)) {
                     var bal = customers[i].prepaidBalance || customers[i].creditBalance || 0;
                     if (bal > 0) {
                         creditUsed = Math.min(bal, finalAmount);
@@ -976,6 +984,15 @@ function _finishTablePayment(tableId, method, serverTable, localTable) {
             hideToast(_paymentToastId);
             DB.flushRealtime();
             _releasePaymentLock(tableId);
+            // Tiền dư đã trừ trước đó phải hoàn lại nếu ghi lịch sử/thu tiền hỏng.
+            // Đợi creditPromise resolve để không hoàn khi chính nó bị lỗi.
+            if (creditUsed > 0 && customerId && typeof addCustomerCredit === 'function') {
+                creditPromise.then(function () {
+                    return addCustomerCredit(customerId, creditUsed, 'Hoàn tiền dư do lỗi thanh toán bàn ' + tableName);
+                })['catch'](function (refundErr) {
+                    console.error('[AUDIT] Không hoàn được tiền dư:', refundErr);
+                });
+            }
             console.error('[AUDIT] lỗi thanh toán bàn ' + tableId + ':', err);
 
             // Khôi phục bàn: bàn đã bị xoá lúc giành quyền thanh toán. Nếu
@@ -1223,6 +1240,29 @@ function debtAtTable(tableId) {
             var debtAmount = table.total;
             var creditUsed = 0;
             
+            // Giành bàn (giống thanh toán): hai máy cùng bấm Ghi nợ thì chỉ
+            // một máy được ghi, máy kia báo trùng và bỏ qua.
+            var localTable = table;
+            var claimedTable = null;
+            var debtCommitted = false;
+            var hadClaim = typeof DB.claimTable === 'function';
+            var claimPromise = Promise.resolve().then(function () {
+                return hadClaim ? DB.claimTable(String(tableId)) : { claimed: true, table: table, reason: '' };
+            });
+
+            claimPromise.then(function(claim) {
+            if (!claim.claimed) {
+                hideToast(_paymentToastId);
+                _releasePaymentLock(tableId);
+                showToast('⚠️ ' + (claim.reason || 'Bàn đã được xử lý ở máy khác') + '. Không ghi nhận trùng.', 'warning', 3500);
+                if (typeof renderTables === 'function') renderTables();
+                return;
+            }
+            table = claim.table || table;
+            claimedTable = table;
+            debtAmount = table.total;
+            tableTime = _calcTableTime(table.startTime) || '';
+
             _withRealtimeSuppressed(function() {
                 // Dùng chung deductIngredients() của ingredients.js (đã có idempotency
                 // + ghi ingredient_transactions). Trước đây debtAtTable có bản trừ kho
@@ -1245,6 +1285,7 @@ function debtAtTable(tableId) {
                 }).then(function(debtResult) {
                     debtAmount = debtResult.debtAmount;
                     creditUsed = debtResult.creditUsed;
+                    debtCommitted = true;
                     
                     // KHÔNG gọi addHistory ở đây nữa.
                     // addCustomerDebt (customers.js) ĐÃ tự ghi 1 transaction
@@ -1255,10 +1296,9 @@ function debtAtTable(tableId) {
                     // gộp vào transaction đó nên không mất thông tin nào.
                     return true;
                 }).then(function() {
-                    // FIX THỨ TỰ GHI: xóa bàn SAU khi đã ghi lịch sử (trong
-                    // addCustomerDebt). Trước đây addHistory + DB.remove chạy song
-                    // song -> ghi lịch sử fail thì bàn đã mất mà lịch sử trống.
-                    return DB.remove('tables', String(tableId));
+                    // claimTable() đã xoá bàn để giành quyền; chỉ xoá thêm khi
+                    // chạy trên DB cũ không có claimTable (giữ hành vi cũ).
+                    return hadClaim ? true : DB.remove('tables', String(tableId));
                 });
             }).then(function() {
                 // Gửi thông báo Telegram giao dịch ghi nợ
@@ -1316,10 +1356,17 @@ function debtAtTable(tableId) {
                 }
             }).catch(function(err) {
                 hideToast(_paymentToastId);
-                // Bàn vẫn còn (vì DB.remove chạy sau addHistory) -> nhả khoá cho thử lại
                 _releasePaymentLock(tableId);
-                showToast('❌ Lỗi ghi nợ: ' + (err.message || err) + '. Bàn vẫn còn, vui lòng thử lại.', 'error', 4000);
+                // Chỉ trả bàn khi nợ CHƯA được ghi. Nếu nợ đã ghi mà lỗi ở bước
+                // sau thì giữ bàn đã giành, không cho ghi nợ lần hai.
+                if (claimedTable && !debtCommitted && typeof DB.releaseTableClaim === 'function') {
+                    DB.releaseTableClaim(String(tableId), localTable).then(function(restored) {
+                        if (!restored) console.warn('[DEBT] Không khôi phục được bàn ' + tableId + ' - cần kiểm tra tay');
+                    });
+                }
+                showToast('❌ Lỗi ghi nợ: ' + (err.message || err) + '. ' + (claimedTable && !debtCommitted ? 'Đã trả lại bàn' : 'Bàn đã được xử lý') + ', vui lòng thử lại.', 'error', 4000);
                 if (typeof renderTables === 'function') renderTables();
+            });
             });
         });
     })['catch'](function(err) {

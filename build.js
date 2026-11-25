@@ -30,7 +30,9 @@ var child = require('child_process');
 var ROOT = __dirname;   // = pos2018/
 var POS = ROOT;          // = pos2018/
 var OUT = path.join(ROOT, 'js.min');
-var INDEX = path.join(POS, 'index.html');
+// Tat ca 4 trang HTML deu nap js.min/ + css.min/; phai doi ?v= tren ca bon
+// neu khong may se giu ban cu cua file min (vi du tables.min.js).
+var PAGES = ['index.html', 'pos.html', 'mangdi.html', 'takeaway.html'];
 
 // Thu muc CSS cung duoc app nap qua css.min/*.min.css. Phai build nua,
 // neu khong sua CSS se khong bao gio len may POS.
@@ -282,20 +284,26 @@ if (fs.existsSync(CSS_DIR)) {
 }
 
 // ---------------------------------------------------------------------
-// Tang ?v= de may POS tai lai file moi
+// Tang ?v= de may POS tai lai file moi (mot stamp dung cho ca 4 trang)
 var stamp = Date.now();
-var idx = fs.readFileSync(INDEX, 'utf8');
 var changed = 0;
-idx = idx.replace(/js\.min\/([A-Za-z0-9_\-]+)\.min\.js(\?v=\d+)?/g, function (all, base) {
-    changed++;
-    return 'js.min/' + base + '.min.js?v=' + stamp;
+PAGES.forEach(function (name) {
+    var pagePath = path.join(POS, name);
+    if (!fs.existsSync(pagePath)) return;   // trang nao chua co thi bo qua
+    var html = fs.readFileSync(pagePath, 'utf8');
+    var before = html;
+    // JS: <script src="js.min/xxx.min.js?v=...">
+    html = html.replace(/js\.min\/([A-Za-z0-9_\-]+)\.min\.js(\?v=\d+)?/g, function (all, base) {
+        changed++;
+        return 'js.min/' + base + '.min.js?v=' + stamp;
+    });
+    // CSS: <link href="css.min/xxx.min.css?v=...">
+    html = html.replace(/css\.min\/([A-Za-z0-9_\-]+)\.min\.css(\?v=\d+)?/g, function (all, base) {
+        changed++;
+        return 'css.min/' + base + '.min.css?v=' + stamp;
+    });
+    if (html !== before) fs.writeFileSync(pagePath, html, 'utf8');
 });
-// Tang ?v= cho CSS: app nap qua <link href="css.min/....min.css?v=...">
-idx = idx.replace(/css\.min\/([A-Za-z0-9_\-]+)\.min\.css(\?v=\d+)?/g, function (all, base) {
-    changed++;
-    return 'css.min/' + base + '.min.css?v=' + stamp;
-});
-fs.writeFileSync(INDEX, idx, 'utf8');
 
 // ---------------------------------------------------------------------
 console.log('');
@@ -311,5 +319,5 @@ console.log('  CSS da build    : ' + cssBuilt + '/' + cssList.length + '  ' +
     (cssList.length ? '(' + (cssBefore / 1024).toFixed(1) + ' KB -> ' + (cssAfter / 1024).toFixed(1) + ' KB)' : ''));
 console.log('  ?v= moi         : ' + stamp + ' (' + changed + ' the)');
 console.log('');
-console.log('  index.html van nap js.min/ + css.min/ - KHONG doi.');
+console.log('  cac trang van nap js.min/ + css.min/ - KHONG doi.');
 console.log('  Nho chay lai "node build.js" sau moi lan sua file nguon (JS hoac CSS).');

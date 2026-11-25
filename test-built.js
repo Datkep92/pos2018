@@ -14,7 +14,8 @@ var MAP = {
     'history': 'history.min.js',
     'employees': 'employees.min.js',
     'split-transfer-merge': 'split-transfer-merge.min.js',
-    'realtime-pos': 'realtime-pos.min.js'
+    'realtime-pos': 'realtime-pos.min.js',
+    'manager-detail': 'manager-detail.min.js'
 };
 
 var TESTS = [
