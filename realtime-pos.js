@@ -925,7 +925,29 @@ function _updateRecentToastTimes() {
 }
 
 // ========== INIT REALTIME (RÚT GỌN) ==========
+// Cờ: initRealtime() gắn listener cho mọi collection và khởi động timer dọn
+// cache. Gọi lần thứ hai (DOMContentLoaded bắn lại, hoặc một đoạn mã khác
+// gọi tay) sẽ chồng listener: mỗi thay đổi Firebase bị xử lý hai lần, hai
+// timer cùng chạy, và bảng bàn/bill bị vẽ lại liên tục.
+var _realtimeInitialized = false;
 function initRealtime() {
+    if (_realtimeInitialized) {
+        console.warn('[Realtime] initRealtime() đã chạy, bỏ qua lần gọi sau');
+        return;
+    }
+    _realtimeInitialized = true;
+    try {
+        _initRealtimeBody();
+    } catch (e) {
+        // Nối listener hỏng giữa đường (DB chưa sẵn sàng, thiếu hàm...): trả cờ về
+        // false để lần gọi sau còn nối lại được, thay vì chết im tới khi F5.
+        _realtimeInitialized = false;
+        console.error('[Realtime] initRealtime() lỗi, sẽ thử lại lần sau:', e && e.message ? e.message : e);
+    }
+}
+
+// Thân thật của initRealtime, tách ra để initRealtime bắt được lỗi đồng bộ.
+function _initRealtimeBody() {
     // ============================================================
     // TABLES
     // ============================================================

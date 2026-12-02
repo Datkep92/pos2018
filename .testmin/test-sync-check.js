@@ -113,6 +113,7 @@ vm.runInContext([
     ex('_hasDuePending'),
     ex('processSyncQueue'),
     ex('_settleSyncLoop'),
+    ex('_drainSyncQueue'),
     ex('_sortByPriority'),
     ex('_runSyncQueueOnce'),
     ex('_markItemSynced'),
@@ -156,7 +157,7 @@ function reset() {
     SYNC.errorMessage = null;
     LOCAL = {};
     sandbox.localStorage.store = {};
-    vm.runInContext('_syncLoopPromise = null; _syncLoopAgain = false; _dirtyCollections = {};' +
+    vm.runInContext('_syncLoopPromise = null; _syncLoopAgain = false; _syncDrainPasses = 0; _dirtyCollections = {};' +
         ' _syncConflicts = []; isOnline = true;', sandbox);
 }
 // Cho microtask chay het (timer that cua HOST, khong phai setTimeout bi stub)
@@ -462,6 +463,8 @@ function drain() {
     sandbox.loadFromLocal = function () { return Promise.reject(new Error('IndexedDB hong')); };
     var r10 = await checkSync({ collections: ['customers'] });
     ok('loadFromLocal loi khong lam hong bao cao', !!r10 && !!r10.collections.customers);
+    // tra stub ve nhu cu, khong de cac nhom test sau doc may rong
+    sandbox.loadFromLocal = function (col) { return Promise.resolve(LOCAL[col] || []); };
     eq('may rong, server co -> diverged', r10.conclusion, 'diverged');
 
     // offline: reject
@@ -531,6 +534,79 @@ function drain() {
     eq('hang doi rong: 0 failed', st0.totalFailed, 0);
     eq('hang doi rong: oldestPendingAt = null', st0.oldestPendingAt, null);
     eq('hang doi rong: lastError = null', st0.lastError, null);
+
+    // =================================================================
+    group('S7: BANG DAC BIET (info) VA THAY DOI O BANG KHONG SO KEY');
+    // info: may chi co mot dong id 'shop_config', Firebase la object phang
+    // {name, lockPassword...} -> khong duoc bao lech (truoc day bao lech 100%).
+    reset();
+    KEYS = { byCol: { info: { name: true, lockPassword: true, telegramBotToken: true } } };
+    LOCAL.info = [{ id: 'shop_config', name: 'Quan A' }];
+    var i1 = await checkSync({ collections: ['info'] });
+    eq('info hai ben deu co: ket luan ok', i1.conclusion, 'ok');
+    eq('info: danh dau bang dac biet', i1.collections.info.special, true);
+    eq('info: khong bao may thieu', i1.collections.info.counts.missingLocal, 0);
+    eq('info: khong bao chua len Firebase', i1.collections.info.counts.missingOnServer, 0);
+    eq('info: localCount', i1.collections.info.localCount, 1);
+    eq('info: serverCount', i1.collections.info.serverCount, 3);
+
+    // info: may chua tai ve
+    reset();
+    KEYS = { byCol: { info: { name: true } } };
+    var i2 = await checkSync({ collections: ['info'] });
+    eq('info: Firebase co, may chua co -> lech', i2.conclusion, 'diverged');
+
+    // info: may co, Firebase trong
+    reset();
+    KEYS = {};
+    LOCAL.info = [{ id: 'shop_config' }];
+    var i3 = await checkSync({ collections: ['info'] });
+    eq('info: may co, Firebase trong -> lech', i3.conclusion, 'diverged');
+    eq('info: serverCount 0', i3.collections.info.serverCount, 0);
+
+    // info ca hai ben trong: khong bao lech
+    reset();
+    KEYS = {};
+    var i4 = await checkSync({ collections: ['info'] });
+    eq('info: ca hai trong -> ok', i4.conclusion, 'ok');
+
+    // Con don hang chua gui o bang NGOAI danh sach so key (transactions)
+    reset();
+    KEYS = { byCol: { customers: { c1: true } } };
+    LOCAL.customers = [{ id: 'c1' }];
+    syncQueue.push(mkItem('create', 'transactions', 't1'));
+    var o1 = await checkSync({ collections: ['customers'] });
+    eq('con don chua gui: ket luan KHONG duoc la ok', o1.conclusion, 'pendingOnly');
+    eq('bang duoc so van ok', o1.collections.customers.status, 'ok');
+    eq('dem thay doi o bang khac', o1.otherPending, 1);
+
+    // Thay doi o bang khac da het luot thu lai -> lech
+    reset();
+    KEYS = { byCol: { customers: { c1: true } } };
+    LOCAL.customers = [{ id: 'c1' }];
+    syncQueue.push(mkItem('create', 'transactions', 't2', { status: 'failed' }));
+    var o2 = await checkSync({ collections: ['customers'] });
+    eq('thay doi that bai o bang khac: lech', o2.conclusion, 'diverged');
+    eq('dem muc that bai o bang khac', o2.otherFailed, 1);
+
+    // So dem la so THAT, danh sach chi cat 20
+    reset();
+    var many = {};
+    for (var mi = 0; mi < 25; mi++) many['extra' + mi] = true;
+    KEYS = { byCol: { customers: many } };
+    LOCAL.customers = [];
+    var o3 = await checkSync({ collections: ['customers'] });
+    eq('may thieu 25 ban ghi -> lech', o3.conclusion, 'diverged');
+    eq('dem that la 25', o3.collections.customers.counts.missingLocal, 25);
+    eq('danh sach chi giu 20', o3.collections.customers.missingLocal.length, 20);
+
+    // counts luon co tren bang so key binh thuong
+    reset();
+    KEYS = { byCol: { customers: { c1: true, c2: true } } };
+    LOCAL.customers = [{ id: 'c1' }, { id: 'c2' }];
+    var o4 = await checkSync({ collections: ['customers'] });
+    eq('counts.missingOnServer = 0', o4.collections.customers.counts.missingOnServer, 0);
+    eq('counts.pending = 0', o4.collections.customers.counts.pending, 0);
 
     // =================================================================
     console.log('\n=========================================');

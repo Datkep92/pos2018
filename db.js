@@ -1838,6 +1838,7 @@
             existing.timestamp = Date.now();
             existing.dirtyAt = Date.now();
             existing.lastError = null;      // dữ liệu đã đổi, lỗi cũ không còn ý nghĩa
+            existing.nextRetryAt = null;    // đã đổi thì gửi ngay, không chờ hết backoff cũ
             saveToLocal('sync_queue', existing);
             if (isOnline) processSyncQueue();
             return existing.id;
@@ -1863,6 +1864,7 @@
                 pendingCreate.timestamp = Date.now();
                 pendingCreate.dirtyAt = Date.now();
                 pendingCreate.lastError = null;
+                pendingCreate.nextRetryAt = null;
                 saveToLocal('sync_queue', pendingCreate);
                 if (isOnline) processSyncQueue();
                 return pendingCreate.id;
@@ -1997,15 +1999,85 @@
         });
     }
 
+    // ========== MỘT LƯỢT ĐỒNG BỘ TẠI MỘT THỜI ĐIỂM ==========
+    // Trước đây processSyncQueue() không có cờ nào. Nó được gọi từ addToSyncQueue(),
+    // từ _debouncedProcessSyncQueue(), từ chính _handleSyncError() sau thời gian
+    // chờ, và từ các nút trong tab Cài đặt. Hai lượt chạy chồng nhau cùng đọc
+    // syncQueue và cùng gửi ĐÚNG một mục lên Firebase: bản ghi bị ghi hai lần,
+    // _meta/<collection>/maxVersion tăng gấp đôi cho mỗi bản ghi, và lượt chậm
+    // hơn gọi _markItemSynced() trên mục đã bị lượt kia xoá khỏi hàng đợi.
+    // Nay: mọi lời gọi dùng chung một lượt đang chạy. Lời gọi đến giữa lượt không
+    // bị vứt đi - nó bật _syncLoopAgain để có lượt kế tiếp ngay sau khi lượt này
+    // xong, nên mục vừa thêm không phải chờ 100ms của debounce.
+    var _syncLoopPromise = null;
+    var _syncLoopAgain = false;
+    var _syncDrainPasses = 0;
+
     function processSyncQueue() {
+        if (!isOnline) return Promise.resolve();
+        // Mọi lời gọi trong CÙNG một đợt dùng chung một promise, và promise đó chỉ
+        // resolve khi hàng đợi đã cạn mục đến lượt - kể cả các lượt nối tiếp do
+        // mục được thêm giữa chừng. Nhờ vậy `await processSyncQueue()` giữ đúng
+        // nghĩa cũ ("đã đẩy xong thay đổi cục bộ lên server rồi mới đọc
+        // Firebase" - quickSync, smartSync, forceSyncFromFirebase, fullSync đều
+        // dựa vào điều này) mà không có hai lượt chạy chồng nhau.
+        _syncLoopAgain = true;
+        if (!_syncLoopPromise) {
+            _syncLoopPromise = _drainSyncQueue();
+        }
+        return _syncLoopPromise;
+    }
+
+    // Một lượt, rồi tiếp lượt kế tiếp nếu trong lúc chạy có lời gọi mới và còn mục
+    // thật sự đến lượt. Tất cả nối vào cùng một promise trả cho người gọi.
+    function _drainSyncQueue() {
+        _syncDrainPasses++;
+        return _runSyncQueueOnce().then(function() {
+            return _settleSyncLoop();
+        }, function(err) {
+            _syncLoopPromise = null;
+            _syncLoopAgain = false;
+            _syncDrainPasses = 0;
+            throw err;
+        });
+    }
+
+    function _settleSyncLoop() {
+        // Dừng khi: không còn ai chờ thêm, đã mất mạng, hoặc đã chạy quá nhiều
+        // lượt trong một đợt (lưới an toàn - một mục đến lượt mà lượt này không
+        // xử lý dứt điểm sẽ không làm treo vòng lặp).
+        if (!_syncLoopAgain || !isOnline || _syncDrainPasses >= 20 || !_hasDuePending()) {
+            _syncLoopPromise = null;
+            _syncLoopAgain = false;
+            _syncDrainPasses = 0;
+            return Promise.resolve();
+        }
+        _syncLoopAgain = false;
+        return _drainSyncQueue();
+    }
+
+    // Mục này đã đến lượt gửi chưa.
+    function _isDue(q) {
+        if (!q || q.status !== 'pending') return false;
+        if (!_queueBelongsToCurrentShop(q)) return false;
+        if (q.nextRetryAt && q.nextRetryAt > Date.now()) return false;
+        return true;
+    }
+
+    function _hasDuePending() {
+        for (var i = 0; i < syncQueue.length; i++) {
+            if (_isDue(syncQueue[i])) return true;
+        }
+        return false;
+    }
+
+    function _runSyncQueueOnce() {
         if (!isOnline) return Promise.resolve();
         // CHỈ gửi mục thuộc shop đang mở. Mục của shop khác giữ nguyên trong hàng
         // đợi, để quay lại shop đó rồi gửi tiếp. Không có bước lọc này thì
         // đăng nhập shop B sẽ đẩy giao dịch chưa gửi của shop A vào database
         // của shop B.
-        var pending = syncQueue.filter(function(q) {
-            return q.status === 'pending' && _queueBelongsToCurrentShop(q);
-        });
+        var pending = syncQueue.filter(_isDue);
         if (pending.length === 0) return Promise.resolve();
         
         // PHASE 4: Sắp xếp theo priority trước khi batch
@@ -2150,18 +2222,223 @@
         var MAX_RETRY = 5;
         if (item.retryCount < MAX_RETRY) {
             item.status = 'pending';
+            var delay = Math.min(2000 * Math.pow(2, item.retryCount - 1), 30000); // exponential backoff, max 30s
+            // Mốc sớm nhất được thử lại: _isDue() bỏ qua mục còn trước mốc này,
+            // nên lượt đồng bộ chạy ngay sau đó không đập lại Firebase khi mạng
+            // vừa rớt mà chờ đúng thời gian giãn cách.
+            item.nextRetryAt = Date.now() + delay;
+            console.warn('  ⚠️ Retry', item.retryCount, 'for', item.collection, item.targetId, 'in', delay + 'ms');
             return saveToLocal('sync_queue', item).then(function() {
-                var delay = Math.min(2000 * Math.pow(2, item.retryCount - 1), 30000); // exponential backoff, max 30s
-                console.warn('  ⚠️ Retry', item.retryCount, 'for', item.collection, item.targetId, 'in', delay + 'ms');
-                return new Promise(function(r) { setTimeout(r, delay); });
-            }).then(function() {
-                return processSyncQueue();
+                // KHÔNG chờ trong chuỗi đồng bộ: trước đây hàm này chờ hết thời
+                // gian giãn cách (tới 30s) rồi gọi lại processSyncQueue() ngay
+                // trong chuỗi đang chạy - chuỗi treo, mọi mục khác cùng hàng đợi
+                // phải chờ theo, và lượt mới chạy chồng lên lượt cũ.
+                setTimeout(function() {
+                    if (isOnline) processSyncQueue();
+                }, delay);
             });
-        } else {
-            item.status = 'failed';
-            console.error('❌ Sync failed after ' + MAX_RETRY + ' retries:', item.action, item.collection, item.targetId, 'Error:', item.lastError);
-            return saveToLocal('sync_queue', item);
         }
+        item.status = 'failed';
+        item.nextRetryAt = null;
+        console.error('❌ Sync failed after ' + MAX_RETRY + ' retries:', item.action, item.collection, item.targetId, 'Error:', item.lastError);
+        return saveToLocal('sync_queue', item);
+    }
+
+    // ========== KIỂM TRA ĐỒNG BỘ (chỉ đọc) ==========
+    // So danh sách key trên máy với danh sách key trên Firebase cho từng
+    // collection. KHÔNG sửa dữ liệu ở đâu: chỉ trả báo cáo để chủ quán biết máy
+    // thiếu bản ghi nào, bản ghi nào chưa lên Firebase.
+    //   missingOnServer: có trên máy, không có trên Firebase, không có trong
+    //                    hàng đợi -> mất đồng bộ thật sự.
+    //   missingLocal   : có trên Firebase mà máy không có -> máy đang thiếu.
+    //   pending        : đang chờ gửi (bình thường).
+    //   failed         : đã thử 5 lần vẫn lỗi -> mất đồng bộ thật sự.
+    // conclusion: 'ok' | 'pendingOnly' | 'diverged' | 'partial'
+    function checkSync(opts) {
+        opts = opts || {};
+        if (!isOnline) return Promise.reject(new Error('Offline'));
+        var list = (opts.collections && opts.collections.length)
+            ? opts.collections.slice()
+            : Object.keys(MASTER_COLLECTIONS);
+
+        // Bảng lưu khác dạng ở hai bên nên KHÔNG so key được:
+        //   info - máy chỉ có một dòng id 'shop_config', còn Firebase /info là
+        //   object phẳng {name, telegramBotToken, lockPassword...}. So key sẽ báo
+        //   lệch 100% mỗi lần bấm. Hai hàm reconcile cũng bỏ qua bảng này.
+        var SPECIAL_COLLECTIONS = { info: true };
+
+        // Bản ghi đang nằm trong hàng đợi: chênh lệch với Firebase là đương nhiên.
+        var waiting = {};
+        for (var i = 0; i < syncQueue.length; i++) {
+            var q = syncQueue[i];
+            if (!_queueBelongsToCurrentShop(q)) continue;
+            if (q.status !== 'pending' && q.status !== 'failed') continue;
+            var qid = q.targetId !== undefined ? q.targetId : (q.data && q.data.id);
+            if (qid === undefined || qid === null) continue;
+            if (!waiting[q.collection]) waiting[q.collection] = {};
+            waiting[q.collection][String(qid)] = q.status;
+        }
+
+        var report = {
+            shopId: CURRENT_SHOP_ID,
+            checkedAt: Date.now(),
+            collections: {},
+            conclusion: 'ok'
+        };
+        var anyDiverged = false, anyPending = false, anyUnreadable = false;
+
+        // Thay đổi còn chờ gửi ở các bảng KHÔNG nằm trong danh sách so key
+        // (transactions, cost_transactions, inventory_transactions...). Không so
+        // được với Firebase nhưng vẫn phải báo: kết luận "khớp nhau" trong khi
+        // còn đơn chưa lên là nói sai đúng lúc cần biết nhất.
+        var checkedCols = {};
+        for (var ci = 0; ci < list.length; ci++) checkedCols[list[ci]] = true;
+        var otherPending = 0, otherFailed = 0;
+        for (var qi = 0; qi < syncQueue.length; qi++) {
+            var oq = syncQueue[qi];
+            if (!_queueBelongsToCurrentShop(oq)) continue;
+            if (checkedCols[oq.collection]) continue;
+            if (oq.status === 'pending') otherPending++;
+            else if (oq.status === 'failed') otherFailed++;
+        }
+        report.otherPending = otherPending;
+        report.otherFailed = otherFailed;
+        if (otherPending > 0) anyPending = true;
+        if (otherFailed > 0) anyDiverged = true;
+
+        function checkOne(collection) {
+            var waited = waiting[collection] || {};
+            return Promise.all([
+                loadFromLocal(collection).catch(function() { return []; }),
+                _getFirebaseKeys(collection)
+            ]).then(function(res) {
+                var rows = res[0] || [];
+                var serverKeys = res[1] || {};
+                var localKeys = {};
+                for (var r = 0; r < rows.length; r++) {
+                    if (rows[r] && rows[r].id !== undefined && rows[r].id !== null) {
+                        localKeys[String(rows[r].id)] = true;
+                    }
+                }
+                var localCount = Object.keys(localKeys).length;
+                var serverCount = Object.keys(serverKeys).length;
+
+                if (SPECIAL_COLLECTIONS[collection]) {
+                    // Bảng đặc biệt: chỉ chấm "máy có / Firebase có", không so key.
+                    var hasLocal = localCount > 0, hasServer = serverCount > 0;
+                    report.collections[collection] = {
+                        status: hasLocal === hasServer ? 'ok' : 'diverged',
+                        special: true,
+                        localCount: localCount,
+                        serverCount: serverCount,
+                        missingOnServer: [], missingLocal: [], pending: [], failed: [],
+                        counts: { missingOnServer: 0, missingLocal: 0, pending: 0, failed: 0 }
+                    };
+                    if (hasLocal !== hasServer) anyDiverged = true;
+                    return;
+                }
+
+                var missingOnServer = [], missingLocal = [], pendingKeys = [], failedKeys = [];
+                var k;
+                for (k in localKeys) {
+                    if (!localKeys.hasOwnProperty(k)) continue;
+                    if (serverKeys[k]) continue;
+                    if (waited[k] === 'pending') { pendingKeys.push(k); continue; }
+                    if (waited[k] === 'failed') { failedKeys.push(k); continue; }
+                    missingOnServer.push(k);
+                }
+                for (k in serverKeys) {
+                    if (!serverKeys.hasOwnProperty(k)) continue;
+                    if (localKeys[k]) continue;
+                    // Bản ghi đang chờ xoá trên máy: Firebase còn là đúng.
+                    if (waited[k] === 'pending') { pendingKeys.push(k); continue; }
+                    if (waited[k] === 'failed') { failedKeys.push(k); continue; }
+                    missingLocal.push(k);
+                }
+                var status;
+                if (failedKeys.length > 0 || missingOnServer.length > 0 || missingLocal.length > 0) {
+                    status = 'diverged';
+                } else if (pendingKeys.length > 0) {
+                    status = 'pendingOnly';
+                } else {
+                    status = 'ok';
+                }
+                report.collections[collection] = {
+                    status: status,
+                    localCount: localCount,
+                    serverCount: serverCount,
+                    // Danh sách cắt còn 20 mục cho nhẹ, nhưng số đếm là số THẬT:
+                    // lệch 300 bản ghi không được hiện thành "20 bản ghi".
+                    counts: {
+                        missingOnServer: missingOnServer.length,
+                        missingLocal: missingLocal.length,
+                        pending: pendingKeys.length,
+                        failed: failedKeys.length
+                    },
+                    missingOnServer: missingOnServer.slice(0, 20),
+                    missingLocal: missingLocal.slice(0, 20),
+                    pending: pendingKeys.slice(0, 20),
+                    failed: failedKeys.slice(0, 20)
+                };
+                if (status === 'diverged') anyDiverged = true;
+                if (pendingKeys.length > 0) anyPending = true;
+            }, function(err) {
+                anyUnreadable = true;
+                report.collections[collection] = {
+                    status: 'unreadable',
+                    error: (err && err.message) || String(err)
+                };
+            });
+        }
+
+        var chain = Promise.resolve();
+        for (var c = 0; c < list.length; c++) {
+            chain = chain.then((function(col) {
+                return function() { return checkOne(col); };
+            })(list[c]));
+        }
+        return chain.then(function() {
+            if (anyDiverged) report.conclusion = 'diverged';
+            else if (anyUnreadable) report.conclusion = 'partial';
+            else if (anyPending) report.conclusion = 'pendingOnly';
+            else report.conclusion = 'ok';
+            return report;
+        });
+    }
+
+    // Tình trạng hàng đợi đồng bộ trên máy này (không gọi mạng).
+    function getSyncStatus() {
+        var byCollection = {};
+        var totalPending = 0, totalFailed = 0, oldestPendingAt = null, lastError = null;
+        for (var i = 0; i < syncQueue.length; i++) {
+            var q = syncQueue[i];
+            if (!_queueBelongsToCurrentShop(q)) continue;
+            if (q.status !== 'pending' && q.status !== 'failed') continue;
+            var s = byCollection[q.collection] || (byCollection[q.collection] = { pending: 0, failed: 0 });
+            if (q.status === 'failed') {
+                s.failed++;
+                totalFailed++;
+            } else {
+                s.pending++;
+                totalPending++;
+                if (oldestPendingAt === null || q.timestamp < oldestPendingAt) oldestPendingAt = q.timestamp;
+            }
+            if (q.lastError) {
+                lastError = { collection: q.collection, targetId: q.targetId, message: q.lastError, at: q.timestamp };
+            }
+        }
+        return {
+            shopId: CURRENT_SHOP_ID,
+            isOnline: isOnline,
+            running: !!_syncLoopPromise,
+            totalPending: totalPending,
+            totalFailed: totalFailed,
+            oldestPendingAt: oldestPendingAt,
+            byCollection: byCollection,
+            dirtyCollections: Object.keys(_dirtyCollections),
+            unresolvedConflicts: getSyncConflicts().length,
+            lastError: lastError
+        };
     }
 
     function syncToFirebase(item) {
@@ -5086,6 +5363,10 @@ function initDatabase() {
         getShopConfig: getShopConfig,
         reconcileSnapshot: reconcileSnapshot,
         getDirtyCollections: function() { return Object.keys(_dirtyCollections); },
+        // Kiểm tra đồng bộ: so bản ghi trên máy với Firebase (chỉ đọc).
+        checkSync: checkSync,
+        // Tình trạng hàng đợi chờ gửi trên máy (không gọi mạng).
+        getSyncStatus: getSyncStatus,
         renderOn: function(collection, selector, renderFn) {
             return _renderOn(collection, selector, renderFn);
         },
