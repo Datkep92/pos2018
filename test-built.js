@@ -24,6 +24,7 @@ var TESTS = [
     'test-patch-table.js', 'test-realtime-congnhe.js', 'test-reconcile-safe.js',
     'test-refund-congnhe.js', 'test-revenue-match.js', 'test-shop-scope.js',
     'test-split-locks.js', 'test-suppress.js', 'test-sync-queue.js'
+    , 'test-sync-check.js'
 ];
 
 var tmpDir = path.join(ROOT, '.testmin');
