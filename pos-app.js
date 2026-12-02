@@ -652,10 +652,22 @@ function initEventListeners() {
     var nextDayBtn = document.getElementById('nextDayBtn');
     if (nextDayBtn) nextDayBtn.onclick = function() { changeHistoryDate(1); };
 
+    // FIX: pos.html/mangdi.html dùng <select id="historyFilter"> (không có chip tĩnh).
+    // Gán onchange thay vì addEventListener để dù initEventListeners() chạy lại
+    // (nhánh success hoặc fallback lỗi) cũng không gắn trùng handler.
+    var historyFilter = document.getElementById('historyFilter');
+    if (historyFilter) {
+        historyFilter.onchange = function() {
+            renderHistoryByDate(currentHistoryDate);
+        };
+    }
+
     // FIX: Event delegation cho filter-chip (cả trong #historyFilterChips và #historyStaffChips)
-    // Dùng delegation trên container cha để tránh phải gán lại listener khi staff chips được tạo động
+    // Dùng delegation trên container cha để tránh phải gán lại listener khi staff chips được tạo động.
+    // Cờ _historyClickBound chặn addEventListener trùng nếu initEventListeners() chạy lại.
     var historyView = document.getElementById('historyView');
-    if (historyView) {
+    if (historyView && !historyView._historyClickBound) {
+        historyView._historyClickBound = true;
         historyView.addEventListener('click', function(e) {
             var chip = e.target;
             // Kiểm tra nếu click vào .filter-chip (hoặc .staff-chip)
@@ -666,6 +678,19 @@ function initEventListeners() {
                     allChips[j].classList.remove('active');
                 }
                 chip.classList.add('active');
+                // index.html dùng chip, pos/mangdi dùng select. Đồng bộ ngược lại
+                // để nút "Xoá bộ lọc" do history.js dựng cũng reset được select
+                // khi history.js đọc filter từ select.value. Chip staff không có
+                // option tương ứng nên giữ nguyên select.
+                if (historyFilter) {
+                    var chipFilter = chip.getAttribute('data-filter');
+                    for (var k = 0; k < historyFilter.options.length; k++) {
+                        if (historyFilter.options[k].value === chipFilter) {
+                            historyFilter.value = chipFilter;
+                            break;
+                        }
+                    }
+                }
                 renderHistoryByDate(currentHistoryDate);
             }
         });

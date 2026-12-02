@@ -44,6 +44,8 @@
         if (addressEl && data.address !== undefined) addressEl.value = data.address || '';
         var phoneEl = document.getElementById('shopInfoPhone');
         if (phoneEl && data.phone !== undefined) phoneEl.value = data.phone || '';
+        var qrEl = document.getElementById('shopInfoQR');
+        if (qrEl && data.qrCode !== undefined) qrEl.value = data.qrCode || '';
         // Cập nhật lock config nếu có
         var lockStartInput = document.getElementById('settingsLockStartHour');
         if (lockStartInput && data.lockStartHour !== undefined) lockStartInput.value = data.lockStartHour !== null ? data.lockStartHour : '';
@@ -144,6 +146,16 @@
                 // Cập nhật UI
                 _updateTelegramUI(src);
                 _updateShopInfoUI(src);
+                // Node info cũng chứa name/address/phone/qrCode của quán. Chỉ copy
+                // các field có trong src để không xoá thông tin quán khi cập nhật
+                // Telegram từ máy khác (src lúc đó không có mấy field này).
+                if (src.name !== undefined || src.address !== undefined || src.phone !== undefined || src.qrCode !== undefined) {
+                    if (!window.shopInfo) window.shopInfo = { id: 'shop_info' };
+                    if (src.name !== undefined) window.shopInfo.name = src.name || '';
+                    if (src.address !== undefined) window.shopInfo.address = src.address || '';
+                    if (src.phone !== undefined) window.shopInfo.phone = src.phone || '';
+                    if (src.qrCode !== undefined) window.shopInfo.qrCode = src.qrCode || '';
+                }
             });
 
             // Lắng nghe collection 'shop_info'
@@ -219,6 +231,11 @@
             if (typeof firebase === 'undefined' || !firebase.database) return;
             var shopId = (typeof DB !== 'undefined' && DB.getShopId) ? DB.getShopId() : null;
             if (!shopId) return;
+            // Cùng lý do với _initSettingsRealtime(): shop_default có thể là id
+            // fallback trước khi đăng nhập. Chưa đăng nhập mà gắn listener thì
+            // sau khi đổi quán listener vẫn nằm ở quán cũ.
+            var loggedIn = (typeof DB !== 'undefined' && DB.isLoggedIn) ? DB.isLoggedIn() : false;
+            if (!loggedIn) return;
             
             clearInterval(_waitForFirebase);
             var dbRef = firebase.database().ref(shopId);
@@ -364,7 +381,10 @@ function _getCashCountStorageKey() {
     return 'pos_cash_counts_' + shopId + '_' + today;
 }
 
-function _saveCashCountsToLocal() {
+function _saveCashCountsToLocal(force) {
+    // Adjuster trên ngày cũ không được ghi đè số đếm của HÔM NAY.
+    // selectCloseDate() gọi force=true đúng lúc rời hôm nay để lưu số thật.
+    if (_selectedCloseDate && !force) return;
     try {
         var key = _getCashCountStorageKey();
         var data = {};
@@ -1414,13 +1434,22 @@ function _removePendingPickup(id) {
     var obj = _loadPendingPickups();
     if (obj[id]) { delete obj[id]; _savePendingPickups(obj); }
 }
+function _pendingPickupDeleteKey() { return 'pos_pending_deleted_manager_pickups_' + _getPickupShopId(); }
+function _loadPendingPickupDeletes() { try { return JSON.parse(localStorage.getItem(_pendingPickupDeleteKey())) || {}; } catch (e) { return {}; } }
+function _savePendingPickupDeletes(obj) { try { localStorage.setItem(_pendingPickupDeleteKey(), JSON.stringify(obj)); } catch (e) {} }
+function _queuePendingPickupDelete(id) { var obj = _loadPendingPickupDeletes(); obj[id] = Date.now(); _savePendingPickupDeletes(obj); }
+function _removePendingPickupDelete(id) { var obj = _loadPendingPickupDeletes(); if (obj[id]) { delete obj[id]; _savePendingPickupDeletes(obj); } }
+function _hasPendingPickupDeletes() { var obj = _loadPendingPickupDeletes(); for (var k in obj) if (obj.hasOwnProperty(k)) return true; return false; }
 function _flushPendingPickups() {
     try {
         if (typeof firebase === 'undefined' || !firebase.database) return;
         var obj = _loadPendingPickups();
         var keys = [];
         for (var k in obj) if (obj.hasOwnProperty(k)) keys.push(k);
-        if (!keys.length) return;
+        var delObj = _loadPendingPickupDeletes();
+        var delKeys = [];
+        for (var dk in delObj) if (delObj.hasOwnProperty(dk)) delKeys.push(dk);
+        if (!keys.length && !delKeys.length) return;
         var baseRef = firebase.database().ref(_getPickupShopId() + '/manager_cash_pickups');
         for (var i = 0; i < keys.length; i++) {
             (function (id) {
@@ -1430,6 +1459,15 @@ function _flushPendingPickups() {
                     // vẫn lỗi (offline) -> giữ lại để thử lần sau
                 });
             })(keys[i]);
+        }
+        for (var j = 0; j < delKeys.length; j++) {
+            (function (id) {
+                baseRef.child(id).remove().then(function () {
+                    _removePendingPickupDelete(id);
+                }).catch(function () {
+                    // vẫn lỗi -> giữ lại để thử lần sau
+                });
+            })(delKeys[j]);
         }
     } catch (e) {}
 }
@@ -1620,6 +1658,7 @@ function deleteManagerPickup(pickupId) {
         }, 'success', 4000);
     }).catch(function (err) {
         console.error('deleteManagerPickup error:', err);
+        _queuePendingPickupDelete(pickupId);
         // Trả lại vào cache nếu xóa trên Firebase thất bại, nếu không máy này sẽ
         // mất vĩnh viễn pickup khỏi managerPickupTotal trong khi máy khác vẫn thấy
         // -> expectedClosing lệch giữa các máy và số khi chốt ngày sẽ sai.
@@ -1663,7 +1702,7 @@ function selectCloseDate(dateStr) {
     // lúc quay lại hôm nay, cashCounts đang bị zero sẽ ghi đè lên chính số đã lưu
     // rồi _loadCashCountsFromLocal() đọc ra 0 => mất số đếm.
     if (wasToday && !isToday) {
-        _saveCashCountsToLocal();
+        _saveCashCountsToLocal(true);
     }
 
     // Reset bộ đếm tiền khi chuyển ngày
@@ -2221,6 +2260,7 @@ function _loadSettingsConfigFromDB() {
         fill(document.getElementById('shopInfoName'), cfg.name);
         if (cfg.address) fill(document.getElementById('shopInfoAddress'), cfg.address);
         if (cfg.phone) fill(document.getElementById('shopInfoPhone'), cfg.phone);
+        if (cfg.qrCode) fill(document.getElementById('shopInfoQR'), cfg.qrCode);
     }).catch(function () {
         // Không đọc được thì để nguyên form, không đụng gì
     });
@@ -2363,6 +2403,7 @@ function initSettingsTab() {
     // hiện trống hết. Rồi admin bấm "Lưu cấu hình" là saveLockConfig() ghi null
     // lên Firebase và XOÁ mật khẩu khóa bàn của cả shop.
     // Đọc thẳng IndexedDB thì không phụ thuộc thứ tự sự kiện.
+    if (!window.shopConfig) window.shopConfig = {};
     _loadSettingsConfigFromDB();
 
     // Đồng bộ trạng thái toggle khóa chat
@@ -2399,6 +2440,7 @@ function initSettingsTab() {
     }
 
     } catch(e) {
+        console.error('initSettingsTab error:', e);
     }
 }
 
@@ -2554,12 +2596,14 @@ function loadShopInfo() {
     var nameEl = document.getElementById('shopInfoName');
     var addressEl = document.getElementById('shopInfoAddress');
     var phoneEl = document.getElementById('shopInfoPhone');
+    var qrEl = document.getElementById('shopInfoQR');
     if (!nameEl) return;
 
     if (window.shopInfo) {
         nameEl.value = window.shopInfo.name || '';
         addressEl.value = window.shopInfo.address || '';
         phoneEl.value = window.shopInfo.phone || '';
+        if (qrEl) qrEl.value = window.shopInfo.qrCode || '';
     } else {
         // CHƯA có dữ liệu -> KHÔNG xoá ô nhập.
         // Trước đây set về '' ở đây, nên nếu người dùng mở tab sớm (shop_info
@@ -2572,6 +2616,7 @@ function saveShopInfo() {
     var name = _settingsInputValue('shopInfoName');
     var address = _settingsInputValue('shopInfoAddress');
     var phone = _settingsInputValue('shopInfoPhone');
+    var qrCode = _settingsInputValue('shopInfoQR');
 
     if (!name) {
         showToast('⚠️ Vui lòng nhập tên quán', 'warning');
@@ -2592,6 +2637,7 @@ function saveShopInfo() {
         name: name,
         address: address,
         phone: phone,
+        qrCode: qrCode,
         updatedAt: Date.now()
     }).then(function() {
         // Cập nhật biến trong RAM để UI giữ nguyên, không cần F5
@@ -2599,6 +2645,7 @@ function saveShopInfo() {
         window.shopInfo.name = name;
         window.shopInfo.address = address;
         window.shopInfo.phone = phone;
+        window.shopInfo.qrCode = qrCode;
         showToast('✅ Đã lưu thông tin quán', 'success');
     }).catch(function(err) {
         console.error('saveShopInfo error:', err);
@@ -2610,10 +2657,11 @@ function clearShopInfo() {
     if (!confirm('Xóa thông tin quán?')) return;
     var shopId = (typeof DB !== 'undefined' && DB.getShopId) ? (DB.getShopId() || 'shop_default') : (localStorage.getItem('current_shop_id') || 'shop_default');
     var fbRef = firebase.database().ref(shopId + '/info');
-    fbRef.update({ address: '', phone: '' }).then(function() {
+    fbRef.update({ address: '', phone: '', qrCode: '' }).then(function() {
         if (window.shopInfo) {
             window.shopInfo.address = '';
             window.shopInfo.phone = '';
+            window.shopInfo.qrCode = '';
         }
         loadShopInfo();
         showToast('🗑️ Đã xóa thông tin quán', 'info');
@@ -2970,11 +3018,11 @@ function loadLockConfig() {
 }
 
 function saveLockConfig() {
-    var startHour = document.getElementById('settingsLockStartHour').value.trim();
-    var endHour = document.getElementById('settingsLockEndHour').value.trim();
-    var endMinute = document.getElementById('settingsLockEndMinute').value.trim();
-    var tableLockHours = document.getElementById('settingsTableLockHours').value.trim();
-    var lockPassword = document.getElementById('settingsLockPassword').value.trim();
+    var startHour = _settingsInputValue('settingsLockStartHour');
+    var endHour = _settingsInputValue('settingsLockEndHour');
+    var endMinute = _settingsInputValue('settingsLockEndMinute');
+    var tableLockHours = _settingsInputValue('settingsTableLockHours');
+    var lockPassword = _settingsInputValue('settingsLockPassword');
 
     // Validate
     if (startHour) {
@@ -3169,6 +3217,15 @@ function saveGitHubToken() {
         }
     } catch (e) {
         showToast('❌ Lỗi lưu GitHub Token', 'error');
+    }
+}
+
+function clearGitHubToken() {
+    try {
+        localStorage.removeItem(_githubTokenKey);
+        showToast('🗑️ Đã xoá GitHub Token', 'info');
+    } catch (e) {
+        showToast('❌ Lỗi xoá GitHub Token', 'error');
     }
 }
 

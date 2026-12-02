@@ -9,6 +9,10 @@ var _editingIngredientId = null;
 var _savingCategory = false;
 var _savingMenuItem = false;
 var _savingIngredient = false;
+var _savingQuickImport = false;
+var _savingCreateFromIng = false;
+// Bỏ kết quả async cũ khi mở lịch sử sử dụng của nguyên liệu khác.
+var _ingUsageRenderSeq = 0;
 
 // ========== DOM HELPER FUNCTIONS ==========
 // Tránh lỗi khi cấu trúc HTML thay đổi - kiểm tra tồn tại element trước khi đọc value
@@ -121,6 +125,8 @@ function _collectSizeRows(containerSelector, nameSelector, priceSelector, ingSel
 
 // Biến tracking cho filter danh mục dạng nút bấm
 var _invFilterCategoryId = 'all';
+// Từ khóa tìm kiếm món: giữ lại để lọc cùng danh mục khi chuyển filter.
+var _invMenuSearchKeyword = '';
 
 // Biến timeout cho debounce tìm kiếm
 // FIX: tách riêng từng ô tìm kiếm, trước đây dùng chung 1 biến nên gõ ở ô này sẽ huỷ
@@ -135,26 +141,10 @@ function filterInventoryMenu(keyword) {
         _invMenuSearchTimeout = null;
         var container = document.getElementById('invMenuItemList');
         if (!container) return;
-        
-        keyword = _removeAccents(keyword.trim().toLowerCase());
-        if (!keyword) {
-            renderInventoryMenu();
-            return;
-        }
-        
-        var items = _getMenuItems();
-        var filtered = items.filter(function(item) {
-            return _removeAccents(item.name.toLowerCase()).indexOf(keyword) !== -1;
-        });
-        
-        if (filtered.length === 0) {
-            container.innerHTML = '<div class="empty-text">🔍 Không tìm thấy món</div>';
-            return;
-        }
-        
-        // Render lại danh sách đã lọc (dùng _doRenderInventoryMenu với cat='all' để hiển thị tất cả kết quả)
-        var cats = _getMenuCategories();
-        _doRenderInventoryMenu(filtered, cats, 'all', container);
+
+        // Lưu từ khóa rồi dùng chung một đường render để lọc cả tên món lẫn danh mục.
+        _invMenuSearchKeyword = _removeAccents((keyword || '').trim().toLowerCase());
+        renderInventoryMenu();
     }, 150);
 }
 
@@ -163,6 +153,8 @@ function filterInventoryIngredients(keyword) {
     if (_invIngSearchTimeout) clearTimeout(_invIngSearchTimeout);
     _invIngSearchTimeout = setTimeout(function() {
         _invIngSearchTimeout = null;
+        // Bỏ cache render để khi xóa từ khóa, renderInventoryIngredients() chạy lại thay vì return sớm.
+        _invIngLastRenderData = null;
         var container = document.getElementById('invIngredientList');
         if (!container) return;
         
@@ -326,7 +318,7 @@ function closeInvCategoryContextMenu() {
 }
 
 // ========== RENDER DANH MỤC ==========
-function renderInventoryCategoryFilter() {
+function renderInventoryCategoryFilter(skipDbLoad) {
     var filter = document.getElementById('invMenuFilter');
     var catSelect = document.getElementById('invMenuItemCategory');
     var catSelectModal = document.getElementById('invMenuItemCategoryModal');
@@ -336,14 +328,21 @@ function renderInventoryCategoryFilter() {
     var cats = _getMenuCategories();
     
     // Nếu chưa có dữ liệu categories, load từ DB
-    if (cats.length === 0 && typeof DB !== 'undefined' && DB.getAll) {
+    if (cats.length === 0 && !skipDbLoad && typeof DB !== 'undefined' && DB.getAll) {
         DB.getAll('menu_categories').then(function(dbCats) {
             if (dbCats && dbCats.length > 0) {
                 window.menuCategories = dbCats;
                 menuCategories = dbCats;
+            } else {
+                window.menuCategories = [];
+                menuCategories = [];
             }
-            renderInventoryCategoryFilter();
-        }).catch(function() {});
+            renderInventoryCategoryFilter(true);
+        }).catch(function() {
+            window.menuCategories = [];
+            menuCategories = [];
+            renderInventoryCategoryFilter(true);
+        });
         return;
     }
     
@@ -400,19 +399,23 @@ function renderInventoryCategoryFilter() {
     if (catSelectModal) catSelectModal.innerHTML = catOptionsHtml;
 }
 
-function renderInventoryCategories() {
+function renderInventoryCategories(skipDbLoad) {
     var container = document.getElementById('invCategoryList');
     if (!container) return;
     
     var cats = _getMenuCategories();
     
     // Nếu chưa có dữ liệu categories, load từ DB
-    if (cats.length === 0 && typeof DB !== 'undefined' && DB.getAll) {
+    if (cats.length === 0 && !skipDbLoad && typeof DB !== 'undefined' && DB.getAll) {
         DB.getAll('menu_categories').then(function(dbCats) {
             if (dbCats && dbCats.length > 0) {
                 window.menuCategories = dbCats;
+                menuCategories = dbCats;
+            } else {
+                window.menuCategories = [];
+                menuCategories = [];
             }
-            renderInventoryCategories();
+            renderInventoryCategories(true);
         }).catch(function() {
             container.innerHTML = '<div class="empty-text">Chưa có danh mục nào</div>';
         });
@@ -556,9 +559,13 @@ function deleteCategory(catId) {
     
     DB.remove('menu_categories', catId).then(function() {
         showToast('Đã xóa danh mục', 'success');
-        menuCategories = menuCategories.filter(function(c) { return c.id !== catId; });
+        var remaining = menuCategories.filter(function(c) { return c.id !== catId; });
+        menuCategories = remaining;
+        window.menuCategories = remaining;
+        if (_invFilterCategoryId === catId) _invFilterCategoryId = 'all';
         renderInventoryCategories();
         renderInventoryCategoryFilter();
+        renderInventoryMenu();
     }).catch(function(err) {
         showToast('Lỗi xóa danh mục', 'error');
     });
@@ -636,7 +643,7 @@ function renderInventoryMenu() {
             }
         }).catch(function() {
             if (!_scheduleInvMenuRetry()) {
-                container.innerHTML = '<div class="empty-text">Chưa có món ăn nào</div>';
+                container.innerHTML = '<div class="empty-text">' + (_invMenuSearchKeyword ? '🔍 Không tìm thấy món' : 'Chưa có món ăn nào') + '</div>';
             }
         });
         return;
@@ -664,6 +671,11 @@ function renderInventoryMenu() {
 }
 
 function _doRenderInventoryMenu(items, cats, filterCatId, container) {
+    if (_invMenuSearchKeyword) {
+        items = items.filter(function(i) {
+            return _removeAccents((i.name || '').toLowerCase()).indexOf(_invMenuSearchKeyword) !== -1;
+        });
+    }
     if (filterCatId !== 'all') {
         items = items.filter(function(i) { return String(i.categoryId) === String(filterCatId); });
     }
@@ -675,7 +687,7 @@ function _doRenderInventoryMenu(items, cats, filterCatId, container) {
     }
     
     if (items.length === 0) {
-        container.innerHTML = '<div class="empty-text">Chưa có món ăn nào</div>';
+        container.innerHTML = '<div class="empty-text">' + (_invMenuSearchKeyword ? '🔍 Không tìm thấy món' : 'Chưa có món ăn nào') + '</div>';
         return;
     }
     
@@ -1040,9 +1052,9 @@ function _buildAddSizeIngRowHtml(ingId, qty, unit) {
         var unitLabel = ing.unit || '';
         var convInfo = '';
         if (ing.conversionFrom && ing.conversionTo && ing.conversionRate) {
-            convInfo = ' (' + Math.round(stock * 10) / 10 + unitLabel + ' → ~' + Math.round(stock * ing.conversionRate) + ing.conversionTo + ')';
+            convInfo = ' (' + Math.round(stock * 10) / 10 + escapeHtml(unitLabel || '') + ' → ~' + Math.round(stock * ing.conversionRate) + escapeHtml(ing.conversionTo || '') + ')';
         } else {
-            convInfo = ' (' + Math.round(stock * 10) / 10 + unitLabel + ')';
+            convInfo = ' (' + Math.round(stock * 10) / 10 + escapeHtml(unitLabel || '') + ')';
         }
         optionsHtml += '<option value="' + ing.id + '"' + selected + '>' + escapeHtml(ing.name || '') + convInfo + '</option>';
     }
@@ -1086,9 +1098,9 @@ function _addMenuItemIngredientRow(ingId, qty, unit) {
         var unitLabel = ingData.unit || '';
         var convInfo = '';
         if (ingData.conversionFrom && ingData.conversionTo && ingData.conversionRate) {
-            convInfo = ' (' + stock + unitLabel + ' → ~' + Math.round(stock * ingData.conversionRate) + ingData.conversionTo + ')';
+            convInfo = ' (' + stock + escapeHtml(unitLabel || '') + ' → ~' + Math.round(stock * ingData.conversionRate) + escapeHtml(ingData.conversionTo || '') + ')';
         } else {
-            convInfo = ' (' + stock + unitLabel + ')';
+            convInfo = ' (' + stock + escapeHtml(unitLabel || '') + ')';
         }
         optionsHtml += '<option value="' + ingData.id + '"' + selected + ' data-unit="' + escapeHtml(unitLabel) + '">' + escapeHtml(ingData.name || '') + convInfo + '</option>';
     }
@@ -1282,9 +1294,9 @@ function _buildEditSizeIngRowHtml(ingId, qty, unit) {
         var unitLabel = ing.unit || '';
         var convInfo = '';
         if (ing.conversionFrom && ing.conversionTo && ing.conversionRate) {
-            convInfo = ' (' + Math.round(stock * 10) / 10 + unitLabel + ' → ~' + Math.round(stock * ing.conversionRate) + ing.conversionTo + ')';
+            convInfo = ' (' + Math.round(stock * 10) / 10 + escapeHtml(unitLabel || '') + ' → ~' + Math.round(stock * ing.conversionRate) + escapeHtml(ing.conversionTo || '') + ')';
         } else {
-            convInfo = ' (' + Math.round(stock * 10) / 10 + unitLabel + ')';
+            convInfo = ' (' + Math.round(stock * 10) / 10 + escapeHtml(unitLabel || '') + ')';
         }
         optionsHtml += '<option value="' + ing.id + '"' + selected + '>' + escapeHtml(ing.name || '') + convInfo + '</option>';
     }
@@ -1315,9 +1327,9 @@ function _addEditMenuItemIngredientRow(ingId, qty, unit) {
         var unitLabel = ing.unit || '';
         var convInfo = '';
         if (ing.conversionFrom && ing.conversionTo && ing.conversionRate) {
-            convInfo = ' (' + stock + unitLabel + ' → ~' + Math.round(stock * ing.conversionRate) + ing.conversionTo + ')';
+            convInfo = ' (' + stock + escapeHtml(unitLabel || '') + ' → ~' + Math.round(stock * ing.conversionRate) + escapeHtml(ing.conversionTo || '') + ')';
         } else {
-            convInfo = ' (' + stock + unitLabel + ')';
+            convInfo = ' (' + stock + escapeHtml(unitLabel || '') + ')';
         }
         optionsHtml += '<option value="' + ing.id + '"' + selected + ' data-unit="' + escapeHtml(unitLabel) + '">' + escapeHtml(ing.name || '') + convInfo + '</option>';
     }
@@ -1498,6 +1510,7 @@ function renderInventoryIngredients() {
     var currentDataHash = ings.map(function(i) {
         return [
             i.id || '',
+            i.deleted ? '1' : '0',
             i.name || '',
             i.unit || '',
             i.stock === undefined || i.stock === null ? '' : i.stock,
@@ -1631,8 +1644,11 @@ function handleIngredientQuickImport() {
     var qty = parseFloat(qtyInput.value);
     if (!qty || qty <= 0) { showToast('Vui lòng nhập số lượng > 0', 'error'); return; }
     
+    if (_savingQuickImport) return;
     if (typeof addIngredientStock === 'function') {
+        _savingQuickImport = true;
         addIngredientStock(ingId, qty).then(function() {
+            _savingQuickImport = false;
             showToast('✅ Đã nhập kho +' + qty, 'success');
             qtyInput.value = '';
             // Refresh ingredient list
@@ -1649,6 +1665,7 @@ function handleIngredientQuickImport() {
                 }
             }
         }).catch(function(err) {
+            _savingQuickImport = false;
             showToast('Lỗi nhập kho: ' + err.message, 'error');
         });
     } else {
@@ -1874,6 +1891,7 @@ function showIngredientUsage(ingId) {
     var datesEl = document.getElementById('ingUsageDates');
     var txListEl = document.getElementById('ingTxList');
     if (!datesEl) return;
+    var usageSeq = ++_ingUsageRenderSeq;
 
     if (titleEl) titleEl.innerText = '🧂 ' + (ing.name || 'Nguyên liệu');
 
@@ -2042,6 +2060,7 @@ function showIngredientUsage(ingId) {
     }));
 
     Promise.all(txPromises).then(function(results) {
+        if (usageSeq !== _ingUsageRenderSeq) return;
         if (txListEl) {
             // Merge all transactions
             var allTx = [];
@@ -2211,6 +2230,7 @@ function showIngredientUsage(ingId) {
 
     // Query all transactions to find usage
     DB.getAll('transactions').then(function(transactions) {
+        if (usageSeq !== _ingUsageRenderSeq) return;
         // Group by dateKey
         var usageByDate = {};
         var totalUsed = 0;
@@ -2700,7 +2720,7 @@ function _buildAssignSizeIngRowHtml(ingId, qty, unit) {
         var selected = String(ing.id) === String(ingId) ? ' selected' : '';
         var stock = parseFloat(ing.stock) || 0;
         var unitLabel = ing.unit || '';
-        optionsHtml += '<option value="' + ing.id + '"' + selected + '>' + escapeHtml(ing.name || '') + ' (' + Math.round(stock * 10) / 10 + unitLabel + ')</option>';
+        optionsHtml += '<option value="' + ing.id + '"' + selected + '>' + escapeHtml(ing.name || '') + ' (' + Math.round(stock * 10) / 10 + escapeHtml(unitLabel || '') + ')</option>';
     }
     return '<div style="display:flex;gap:4px;margin-top:4px;align-items:center;">' +
         '<select class="assign-ing-ing-select" style="flex:1.2;font-size:11px;padding:4px 6px;">' + optionsHtml + '</select>' +
@@ -2927,7 +2947,7 @@ function _buildCreateSizeIngRowHtml(ingId, qty, unit) {
         var selected = String(ing.id) === String(ingId) ? ' selected' : '';
         var stock = parseFloat(ing.stock) || 0;
         var unitLabel = ing.unit || '';
-        optionsHtml += '<option value="' + ing.id + '"' + selected + '>' + escapeHtml(ing.name || '') + ' (' + Math.round(stock * 10) / 10 + unitLabel + ')</option>';
+        optionsHtml += '<option value="' + ing.id + '"' + selected + '>' + escapeHtml(ing.name || '') + ' (' + Math.round(stock * 10) / 10 + escapeHtml(unitLabel || '') + ')</option>';
     }
     return '<div style="display:flex;gap:4px;margin-top:4px;align-items:center;">' +
         '<select class="create-ing-ing-select" style="flex:1.2;font-size:11px;padding:4px 6px;">' + optionsHtml + '</select>' +
@@ -3038,6 +3058,8 @@ function _handleCreateMenuItemFromIng() {
         ingredients: globalIngs.length > 0 ? globalIngs : []
     };
     
+    if (_savingCreateFromIng) return;
+    _savingCreateFromIng = true;
     DB.create('menu', data).then(function(newItem) {
         showToast('Đã tạo món "' + name + '"', 'success');
         closeModal('createMenuItemFromIngModal');
@@ -3048,6 +3070,8 @@ function _handleCreateMenuItemFromIng() {
         _invalidateLookups();
     }).catch(function(err) {
         if (errorEl) errorEl.innerText = err.message || 'Lỗi tạo món';
+    }).then(function() {
+        _savingCreateFromIng = false;
     });
 }
 

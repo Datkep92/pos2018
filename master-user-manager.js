@@ -6,6 +6,8 @@
 // ========== BIẾN TOÀN CỤC ==========
 var _masterPosList = [];
 var _masterEditingPosId = null;
+var _masterEditingHadConfig = false;
+var _masterListLoading = false;
 
 // ========== KHỞI TẠO TAB MASTER ==========
 function initMasterTab() {
@@ -22,7 +24,12 @@ function initMasterTab() {
     // Tránh render lại toàn bộ mỗi lần click tab
     var existing = container.querySelector('.master-container');
     if (existing) {
-        // Container đã có, không cần render lại
+        // Container có sẵn trong index.html: chỉ nạp lại danh sách POS.
+        // Trước đây return luôn nên master đăng nhập mà không tải lại trang thì danh sách trống.
+        var listEl = document.getElementById('masterPosList');
+        if (listEl && !_masterListLoading) {
+            loadMasterPosList();
+        }
         return;
     }
 
@@ -47,14 +54,26 @@ function loadMasterPosList() {
     var listEl = document.getElementById('masterPosList');
     if (!listEl) return;
 
+    if (_masterListLoading) return;
+    _masterListLoading = true;
+
     listEl.innerHTML = '<div class="master-loading">Đang tải danh sách POS...</div>';
 
     MASTER_CONFIG.getPosList().then(function(posList) {
         _masterPosList = posList || [];
+        _masterListLoading = false;
         renderMasterPosList();
     }).catch(function(err) {
-        listEl.innerHTML = '<div class="master-error">❌ Lỗi tải danh sách: ' + (err.message || 'unknown') + '</div>';
+        _masterListLoading = false;
+        listEl.innerHTML = '<div class="master-error">❌ Lỗi tải danh sách: ' + escapeHtml(err.message || 'unknown') + '</div>';
     });
+}
+
+// ========== HELPER: NHÃN VAI TRÒ ==========
+function _roleLabel(role) {
+    if (role === 'pos_admin' || role === 'admin') return 'Admin POS';
+    if (role === 'pos_staff' || role === 'staff') return 'Nhân viên POS';
+    return role || 'Admin POS';
 }
 
 // ========== HELPER: BUILD HTML CHO 1 CARD POS ==========
@@ -120,7 +139,7 @@ function _buildPosCardHtml(pos, index) {
         '<div class="pos-info-row">' +
             '<span>📌 Mã: <strong>' + escapeHtml(pos.code || '') + '</strong></span>' +
             '<span>👤 User: <strong>' + escapeHtml(pos.username || '') + '</strong></span>' +
-            '<span>🔑 Role: <strong>' + (pos.role || 'pos_admin') + '</strong></span>' +
+            '<span>🔑 Role: <strong>' + escapeHtml(_roleLabel(pos.role)) + '</strong></span>' +
         '</div>' +
         '<div class="pos-config-row">' + configHtml + '</div>' +
         '<div class="pos-actions">' + btns + '</div>' +
@@ -204,6 +223,7 @@ function showEditPosForm(posId) {
 // ========== MODAL FORM THÊM/SỬA POS ==========
 function showPosFormModal(posData) {
     var isEdit = posData && posData.id;
+    _masterEditingHadConfig = !!(isEdit && posData.customFirebaseConfig);
     var title = isEdit ? '✏️ Sửa POS' : '➕ Thêm POS mới';
     var btnText = isEdit ? '💾 Lưu thay đổi' : '➕ Tạo POS';
 
@@ -328,6 +348,16 @@ function handleSavePos() {
         return;
     }
 
+    // Mã POS là khóa trên Firebase: chữ thường không dấu, số, _ hoặc -
+    if (!_masterEditingPosId) {
+        code = code.toLowerCase();
+        if (codeEl.value !== code) codeEl.value = code;
+        if (!/^[a-z0-9_-]{3,}$/.test(code)) {
+            if (statusEl) statusEl.innerHTML = '<span style="color:#dc2626;">⚠️ Mã POS chỉ dùng chữ thường không dấu, số, dấu _ hoặc - (ít nhất 3 ký tự)</span>';
+            return;
+        }
+    }
+
     // Validate config JSON nếu có
     var configObj = null;
     if (configStr) {
@@ -348,6 +378,12 @@ function handleSavePos() {
 
     if (_masterEditingPosId) {
         // Sửa POS
+        if (!configObj && _masterEditingHadConfig) {
+            if (!confirm('POS này đang dùng Firebase riêng.\nĐể trống ô cấu hình là chuyển POS về Firebase mặc định, có thể không thấy dữ liệu hiện tại.\nBạn có chắc muốn bỏ cấu hình Firebase riêng?')) {
+                if (statusEl) statusEl.innerHTML = '';
+                return;
+            }
+        }
         var updateData = {
             name: name,
             username: username,
@@ -355,6 +391,10 @@ function handleSavePos() {
             customFirebaseConfig: configObj
         };
         if (password) {
+            if (password.length < 4) {
+                if (statusEl) statusEl.innerHTML = '<span style="color:#dc2626;">⚠️ Mật khẩu phải có ít nhất 4 ký tự</span>';
+                return;
+            }
             updateData.password = password;
         }
 
@@ -410,7 +450,7 @@ function handleDeletePos(posId) {
         }
     }
 
-    if (!confirm('Bạn có chắc muốn xóa POS "' + posName + '"?\nHành động này không thể hoàn tác!')) return;
+    if (!confirm('Bạn có chắc muốn xóa POS "' + posName + '"?\n\n🔹 POS này sẽ không đăng nhập được nữa.\n🔹 Dữ liệu bán hàng của POS vẫn còn trên Firebase (không bị xóa).\n🔹 Hành động này không thể hoàn tác!')) return;
 
     MASTER_CONFIG.deletePos(posId).then(function() {
         showToast('✅ Đã xóa POS "' + posName + '"', 'success');
@@ -505,9 +545,19 @@ function handleMigratePosData(posId) {
     }
 
     var posName = pos.name || pos.code || '';
-    var configObj = typeof pos.customFirebaseConfig === 'string'
-        ? JSON.parse(pos.customFirebaseConfig)
-        : pos.customFirebaseConfig;
+    var configObj = pos.customFirebaseConfig;
+    if (typeof configObj === 'string') {
+        try {
+            configObj = JSON.parse(configObj);
+        } catch(e) {
+            showToast('❌ Cấu hình Firebase riêng của POS bị lỗi JSON, hãy vào Sửa để nhập lại', 'error');
+            return;
+        }
+    }
+    if (!configObj || !configObj.databaseURL) {
+        showToast('⚠️ Cấu hình Firebase riêng thiếu databaseURL', 'warning');
+        return;
+    }
 
     if (!confirm('Bạn có chắc muốn đồng bộ toàn bộ dữ liệu của POS "' + posName + '" sang Firebase riêng?\n\n' +
         '🔹 Dữ liệu sẽ được sao chép từ Firebase mặc định sang Firebase riêng.\n' +
@@ -538,7 +588,7 @@ function handleMigratePosData(posId) {
         // Khôi phục nút
         if (migrateBtn) {
             migrateBtn.disabled = false;
-            migrateBtn.textContent = '🔄 Đồng bộ DL';
+            migrateBtn.textContent = '🔄 Đồng bộ';
             migrateBtn.style.opacity = '1';
             migrateBtn.style.cursor = 'pointer';
         }
@@ -547,7 +597,7 @@ function handleMigratePosData(posId) {
         var deleteSource = confirm(
             '✅ Đã đồng bộ dữ liệu thành công!\n\n' +
             'Bạn có muốn xóa dữ liệu gốc của POS "' + posName + '" trên Firebase mặc định không?\n\n' +
-            '⚠️ Hành động này sẽ xóa toàn bộ dữ liệu shop_' + pos.code.toLowerCase() + ' trên Firebase gốc.\n' +
+            '⚠️ Hành động này sẽ xóa toàn bộ dữ liệu ' + (pos.shopId || ('shop_' + String(pos.code || '').toLowerCase())) + ' trên Firebase gốc.\n' +
             '⚠️ Dữ liệu đã được sao chép sang Firebase riêng, nhưng hãy chắc chắn trước khi xóa.\n\n' +
             'Nhấn OK để xóa, Cancel để giữ lại.'
         );
@@ -561,7 +611,7 @@ function handleMigratePosData(posId) {
         // Khôi phục nút
         if (migrateBtn) {
             migrateBtn.disabled = false;
-            migrateBtn.textContent = '🔄 Đồng bộ DL';
+            migrateBtn.textContent = '🔄 Đồng bộ';
             migrateBtn.style.opacity = '1';
             migrateBtn.style.cursor = 'pointer';
         }
@@ -589,8 +639,7 @@ function handleDeleteSourceData(posId) {
     }
 
     var posName = pos.name || pos.code || '';
-    var code = pos.code || '';
-    var shopId = 'shop_' + code.toLowerCase();
+    var shopId = pos.shopId || ('shop_' + String(pos.code || '').toLowerCase());
 
     if (!confirm(
         '⚠️ XÓA DỮ LIỆU GỐC\n\n' +
@@ -631,7 +680,7 @@ function handleDeleteSourceData(posId) {
         // Khôi phục nút
         if (deleteBtn) {
             deleteBtn.disabled = false;
-            deleteBtn.textContent = '🗑️ Xóa DL gốc';
+            deleteBtn.textContent = '🗑️ Xóa gốc';
             deleteBtn.style.opacity = '1';
             deleteBtn.style.cursor = 'pointer';
         }

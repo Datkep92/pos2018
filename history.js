@@ -423,10 +423,18 @@ function _renderHistoryCore(dateStr) {
     dateEl.innerText = formatDateDisplay(dateStr);
     dateEl.setAttribute('data-date', dateStr);
     
-    // FIX: Đọc filter từ .filter-chip.active (cả trong #historyFilterChips và #historyStaffChips)
-    // HTML dùng filter-chip buttons, không có <select>
+    // FIX: index.html dùng filter-chip buttons, còn pos.html/mangdi.html dùng <select>.
+    // Ưu tiên chip active nếu có; nếu trang không có chip thì đọc select,
+    // nếu không có cả hai thì mặc định 'all'.
     var activeChip = document.querySelector('#historyFilterChips .filter-chip.active, #historyStaffChips .filter-chip.active');
-    var filter = activeChip ? activeChip.getAttribute('data-filter') : 'all';
+    var filter;
+    if (activeChip) {
+        filter = activeChip.getAttribute('data-filter') || 'all';
+    } else {
+        var filterSelect = document.getElementById('historyFilter');
+        filter = filterSelect ? filterSelect.value : 'all';
+    }
+    if (!filter) filter = 'all';
     _historyFilter = filter;
     
     DB.getTransactionsByDate(dateStr).then(function(transactions) {
@@ -539,6 +547,8 @@ function _renderHistoryCore(dateStr) {
                     for (var c = 0; c < chips.length; c++) chips[c].classList.remove('active');
                     var allChip = document.querySelector('#historyFilterChips .filter-chip[data-filter="all"]');
                     if (allChip) allChip.classList.add('active');
+                    var filterSelect = document.getElementById('historyFilter');
+                    if (filterSelect) filterSelect.value = 'all';
                     _historyFilter = 'all';
                     renderHistoryByDate(currentHistoryDate);
                 };
@@ -1517,6 +1527,11 @@ function addHistory(transaction) {
         creditUsed: transaction.creditUsed || 0,   // Số tiền đã dùng từ prepaidBalance khi ghi nợ/thanh toán
         prepaidChange: transaction.prepaidChange || 0 // Số tiền dư được thêm vào prepaidBalance (overpay)
     };
+    // FIX: customers.js gửi debtSettled = số nợ thực sự được xóa (khác với amount
+    // là tiền thực nhận). refundTransaction cần giá trị này để khôi phục đúng nợ.
+    if (typeof transaction.debtSettled === 'number') {
+        newTrans.debtSettled = transaction.debtSettled;
+    }
     // Bổ sung tên + vai trò nhân viên thực hiện (dùng cho toast giao dịch gần đây)
     var user = DB.getCurrentUser();
     if (user && user.displayName) {

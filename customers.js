@@ -365,7 +365,7 @@ function quickAddCustomer() {
     }
     // Kiểm tra khách đã tồn tại chưa
     for (var i = 0; i < customers.length; i++) {
-        if (customers[i].name.toLowerCase() === name.toLowerCase()) {
+        if (_removeAccents(customers[i].name) === _removeAccents(name)) {
             showToast('Khách "' + name + '" đã tồn tại!', 'warning');
             return;
         }
@@ -1182,6 +1182,8 @@ function addPrepaidBalance(customerId, amount, note) {
     c.creditBalance = c.prepaidBalance;
     c.creditHistory = c.creditHistory || [];
     c.creditHistory.unshift({ id: Date.now(), date: new Date().toISOString(), amount: amount, note: note });
+    // DB._notifyLocal phát event theo debounce; invalidate ngay để render sau DB.update không dùng số dư cũ.
+    _invalidateCustomerCalcCache();
     return DB.update('customers', customerId, { prepaidBalance: c.prepaidBalance, creditBalance: c.creditBalance, creditHistory: c.creditHistory }).then(function() {
         // OPTIMIZE: Không cần DB.getAll('customers') - memory cache đã được cập nhật
     });
@@ -1202,6 +1204,8 @@ function usePrepaidBalance(customerId, amount, note) {
     c.creditHistory = c.creditHistory || [];
     c.creditHistory.unshift({ id: Date.now(), date: new Date().toISOString(), amount: -used, note: note });
     
+    // DB._notifyLocal phát event theo debounce; invalidate ngay để render sau DB.update không dùng số dư cũ.
+    _invalidateCustomerCalcCache();
     return DB.update('customers', customerId, {
         prepaidBalance: c.prepaidBalance,
         creditBalance: c.creditBalance,
@@ -1226,16 +1230,18 @@ function showCustomerSelector(callback) {
 function renderCustomerSelectorList(searchTerm) {
     // Sắp xếp customers theo tên A-Z (không dấu) để dễ tìm kiếm
     var sorted = customers.slice().sort(function(a, b) {
-        var nameA = (a.name || '').toLowerCase();
-        var nameB = (b.name || '').toLowerCase();
+        var nameA = _removeAccents(a.name);
+        var nameB = _removeAccents(b.name);
         if (nameA < nameB) return -1;
         if (nameA > nameB) return 1;
         return 0;
     });
     var filtered = sorted;
     if (searchTerm) {
-        var lower = searchTerm.toLowerCase();
-        filtered = sorted.filter(function(c) { return c.name.toLowerCase().indexOf(lower) !== -1 || (c.phone && c.phone.indexOf(searchTerm) !== -1); });
+        var lower = _removeAccents(searchTerm);
+        if (lower) {
+            filtered = sorted.filter(function(c) { return _removeAccents(c.name).indexOf(lower) !== -1 || (c.phone && _removeAccents(c.phone).indexOf(lower) !== -1); });
+        }
     }
     var container = document.getElementById('customerSelectorList');
     if (!container) return;
@@ -1278,7 +1284,7 @@ function createCustomerFromInput() {
     var name = document.getElementById('customerSelectorSearch').value.trim();
     if (!name) { showToast('Nhập tên khách hàng!', 'warning'); return; }
     for (var i = 0; i < customers.length; i++) {
-        if (customers[i].name.toLowerCase() === name.toLowerCase()) {
+        if (_removeAccents(customers[i].name) === _removeAccents(name)) {
             if (confirm('Khách "' + name + '" đã tồn tại. Chọn khách này?')) {
                 selectCustomer(customers[i].id);
             }

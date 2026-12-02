@@ -83,6 +83,9 @@ var MASTER_CONFIG = (function() {
         }
 
         return init().then(function() {
+            // Mỗi lần đăng nhập xóa trạng thái master cũ, chỉ set lại khi đúng master admin
+            _currentMasterUser = null;
+
             // Kiểm tra master admin trước
             if (username === MASTER_ADMIN_USER && password === MASTER_ADMIN_PASS) {
                 // Nếu master admin có nhập mã POS → vào POS đó với quyền master_admin
@@ -123,6 +126,9 @@ var MASTER_CONFIG = (function() {
                             shopCode: posInfo.code,
                             shopName: posInfo.name || ''
                         };
+
+                        // Ghi nhớ quyền master để tab Master dùng được ngay, không cần tải lại trang
+                        _currentMasterUser = user;
 
                         return {
                             user: user,
@@ -185,7 +191,7 @@ var MASTER_CONFIG = (function() {
 
                 // Kiểm tra username/password từ shop_registry
                 // (thông tin đăng nhập được master admin lưu khi tạo/cập nhật POS)
-                if (posInfo.username !== username || posInfo.password !== password) {
+                if (!posInfo.password || posInfo.username !== username || posInfo.password !== password) {
                     var err = new Error('Sai tên đăng nhập hoặc mật khẩu');
                     if (firebaseConfig) {
                         err.customFirebaseConfig = true; // Đánh dấu để db.js không fallback về legacy
@@ -222,7 +228,9 @@ var MASTER_CONFIG = (function() {
      */
     function getPosList() {
         return init().then(function() {
-            if (!_masterDb) return [];
+            if (!_masterDb) {
+                throw new Error('Chưa kết nối được Firebase, vui lòng tải lại trang');
+            }
             // Đọc từ shop_registry - nơi lưu danh sách POS hiện tại
             return _masterDb.ref('shop_registry').once('value').then(function(snapshot) {
                 var data = snapshot.val() || {};
@@ -235,7 +243,7 @@ var MASTER_CONFIG = (function() {
                         // Map các trường từ cấu trúc shop_registry
                         item.name = item.shopName || item.name || key;
                         item.username = item.adminUser || item.username || 'admin';
-                        item.password = item.adminPass || item.password || '123';
+                        item.password = item.adminPass || item.password || '';
                         item.role = item.role || 'pos_admin';
                         item.shopId = item.shopId || ('shop_' + key);
                         // customFirebaseConfig đã có sẵn trong shop_registry item
@@ -243,8 +251,8 @@ var MASTER_CONFIG = (function() {
                     }
                 }
                 return list;
-            }).catch(function() {
-                return [];
+            }).catch(function(e) {
+                throw new Error('Không đọc được danh sách POS: ' + ((e && e.message) || 'lỗi Firebase'));
             });
         });
     }
@@ -256,7 +264,8 @@ var MASTER_CONFIG = (function() {
      */
     function getPosById(posId) {
         return init().then(function() {
-            if (!_masterDb || !posId) return null;
+            if (!posId) return null;
+            if (!_masterDb) throw new Error('Chưa kết nối được Firebase, vui lòng tải lại trang');
             // Chuyển posId thành mã code (bỏ prefix "pos_")
             var code = posId.replace(/^pos_/, '');
             return _masterDb.ref('shop_registry/' + code).once('value').then(function(snapshot) {
@@ -266,7 +275,7 @@ var MASTER_CONFIG = (function() {
                     data.id = posId;
                     data.name = data.shopName || data.name || code;
                     data.username = data.adminUser || data.username || 'admin';
-                    data.password = data.adminPass || data.password || '123';
+                    data.password = data.adminPass || data.password || '';
                     data.shopId = data.shopId || ('shop_' + code);
                 }
                 return data || null;
@@ -291,7 +300,7 @@ var MASTER_CONFIG = (function() {
                     data.id = 'pos_' + code;
                     data.name = data.shopName || data.name || code;
                     data.username = data.adminUser || data.username || 'admin';
-                    data.password = data.adminPass || data.password || '123';
+                    data.password = data.adminPass || data.password || '';
                     data.shopId = data.shopId || ('shop_' + code);
                 }
                 return data || null;
@@ -311,13 +320,17 @@ var MASTER_CONFIG = (function() {
         if (!isMasterAdmin()) {
             return Promise.reject(new Error('Chỉ master admin mới có thể tạo POS'));
         }
-        if (!data.name || !data.code || !data.username || !data.password) {
+        data = data || {};
+        // Mã POS là khóa trên Firebase: chữ thường, không dấu, không chứa . # $ [ ] /
+        var code = data.code ? String(data.code).trim().toLowerCase() : '';
+        data.code = code;
+        if (!data.name || !code || !data.username || !data.password) {
             return Promise.reject(new Error('Vui lòng nhập đầy đủ thông tin: Tên, Mã POS, Username, Password'));
         }
-        if (data.code.length < 3) {
-            return Promise.reject(new Error('Mã POS phải có ít nhất 3 ký tự'));
+        if (!/^[a-z0-9_-]{3,}$/.test(code)) {
+            return Promise.reject(new Error('Mã POS chỉ dùng chữ thường không dấu, số, dấu _ hoặc - và phải có ít nhất 3 ký tự'));
         }
-        if (data.password.length < 4) {
+        if (String(data.password).length < 4) {
             return Promise.reject(new Error('Mật khẩu phải có ít nhất 4 ký tự'));
         }
 
@@ -325,7 +338,7 @@ var MASTER_CONFIG = (function() {
             // Kiểm tra mã POS đã tồn tại chưa
             return _getPosByCode(data.code).then(function(existing) {
                 if (existing) {
-                    throw new Error('Mã POS "' + data.code + '" đã tồn tại');
+                    throw new Error('Mã POS "' + code + '" đã tồn tại');
                 }
 
                 var shopId = 'shop_' + data.code.toLowerCase();
@@ -334,6 +347,7 @@ var MASTER_CONFIG = (function() {
                 var registryData = {
                     shopName: data.name,
                     shopId: shopId,
+                    shopCode: code,
                     adminUser: data.username,
                     adminPass: data.password,
                     role: data.role || 'pos_admin',
@@ -343,8 +357,8 @@ var MASTER_CONFIG = (function() {
                     updatedAt: Date.now()
                 };
 
-                return _masterDb.ref('shop_registry/' + data.code).set(registryData).then(function() {
-                    // Tạo luôn shop data mặc định trong Firebase
+                return _masterDb.ref('shop_registry/' + code).set(registryData).then(function() {
+                    // Tạo dữ liệu shop mặc định trong đúng Firebase của POS
                     var updates = {};
                     updates[shopId + '/staffs/' + 'staff_admin'] = {
                         id: 'staff_admin',
@@ -358,10 +372,10 @@ var MASTER_CONFIG = (function() {
                     updates[shopId + '/info'] = {
                         id: 'shop_config',
                         name: data.name,
-                        code: data.code,
+                        code: code,
                         createdAt: Date.now()
                     };
-                    return _masterDb.ref().update(updates);
+                    return _writeShopScaffold(data.customFirebaseConfig, updates);
                 }).then(function() {
                     return registryData;
                 });
@@ -475,12 +489,13 @@ var MASTER_CONFIG = (function() {
         }
 
         var code = posId.replace(/^pos_/, '');
-        var shopId = 'shop_' + code.toLowerCase();
 
         return init().then(function() {
-            // Xóa toàn bộ dữ liệu shop_xxx trên Firebase gốc
-            return _masterDb.ref(shopId).remove().then(function() {
-                console.log('[MASTER_CONFIG] Đã xóa dữ liệu gốc:', shopId);
+            return _resolveShopId(code).then(function(shopId) {
+                // Xóa toàn bộ dữ liệu shop_xxx trên Firebase gốc
+                return _masterDb.ref(shopId).remove().then(function() {
+                    console.log('[MASTER_CONFIG] Đã xóa dữ liệu gốc:', shopId);
+                });
             });
         });
     }
@@ -493,8 +508,16 @@ var MASTER_CONFIG = (function() {
      * @returns {Promise}
      */
     function updatePosRegistry(posId, updates) {
+        if (!isMasterAdmin()) {
+            return Promise.reject(new Error('Chỉ master admin mới có thể cập nhật cấu hình POS'));
+        }
+        if (!posId || !updates) {
+            return Promise.reject(new Error('Thiếu thông tin cập nhật POS'));
+        }
         return init().then(function() {
-            if (!_masterDb || !posId || !updates) return;
+            if (!_masterDb) {
+                throw new Error('Chưa kết nối được Firebase, vui lòng tải lại trang');
+            }
             var code = posId.replace(/^pos_/, '');
             var ref = _masterDb.ref('shop_registry/' + code);
             return ref.update(updates).then(function() {
@@ -526,7 +549,7 @@ var MASTER_CONFIG = (function() {
         }
 
         var code = posId.replace(/^pos_/, '');
-        var shopId = 'shop_' + code.toLowerCase();
+        var shopId = null;
         var tempAppName = 'migrate_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
         var tempApp = null;
         var tempDb = null;
@@ -539,6 +562,8 @@ var MASTER_CONFIG = (function() {
         }
 
         return init().then(function() {
+            return _resolveShopId(code).then(function(resolvedShopId) {
+            shopId = resolvedShopId;
             _progress('reading', 'Đang đọc dữ liệu từ Firebase mặc định...');
 
             // Đọc toàn bộ dữ liệu từ Firebase mặc định
@@ -577,6 +602,7 @@ var MASTER_CONFIG = (function() {
                     });
                 });
             });
+            });
         }).then(function() {
             _progress('done', '✅ Đồng bộ dữ liệu hoàn tất!');
         }).catch(function(err) {
@@ -596,10 +622,62 @@ var MASTER_CONFIG = (function() {
         });
     }
 
+    /**
+     * Ghi dữ liệu khởi tạo shop (staff_admin, info) vào đúng Firebase của POS.
+     * POS dùng Firebase riêng thì phải ghi bên đó, nếu không admin đăng nhập vào sẽ thấy shop trống.
+     * Lỗi khi ghi Firebase riêng chỉ cảnh báo, không làm hỏng bước tạo POS.
+     */
+    function _writeShopScaffold(customConfig, updates) {
+        var configObj = customConfig;
+        if (typeof configObj === 'string') {
+            try { configObj = JSON.parse(configObj); } catch(e) { configObj = null; }
+        }
+        if (configObj && configObj.databaseURL) {
+            var tempApp = null;
+            try {
+                tempApp = firebase.initializeApp(configObj, 'create_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6));
+                return tempApp.database().ref().update(updates).then(function() {
+                    try { tempApp.delete(); } catch(e) {}
+                }).catch(function(e) {
+                    try { tempApp.delete(); } catch(e2) {}
+                    console.warn('[MASTER_CONFIG] Không ghi được dữ liệu khởi tạo vào Firebase riêng:', e && e.message);
+                });
+            } catch(e) {
+                console.warn('[MASTER_CONFIG] Không kết nối được Firebase riêng:', e && e.message);
+                return Promise.resolve();
+            }
+        }
+        return _masterDb.ref().update(updates);
+    }
+
+    /**
+     * Lấy shopId thật của POS. POS cũ có thể lưu shopId không theo quy tắc "shop_" + mã,
+     * nếu tự đoán sẽ đồng bộ/xóa sai nhánh dữ liệu.
+     */
+    function _resolveShopId(code) {
+        var fallback = 'shop_' + String(code || '').toLowerCase();
+        if (!_masterDb || !code) return Promise.resolve(fallback);
+        return _masterDb.ref('shop_registry/' + code + '/shopId').once('value').then(function(snapshot) {
+            var shopId = snapshot.val();
+            return (shopId && typeof shopId === 'string') ? shopId : fallback;
+        }).catch(function() {
+            return fallback;
+        });
+    }
+
     // ========== UTILITY ==========
 
     function isMasterAdmin() {
-        return _currentMasterUser && _currentMasterUser.role === 'master_admin';
+        if (_currentMasterUser && _currentMasterUser.role === 'master_admin') return true;
+        // Dự phòng: phiên hiện tại là master nhưng state chưa kịp đồng bộ
+        if (typeof DB !== 'undefined' && DB && typeof DB.getCurrentUser === 'function') {
+            var sessionUser = DB.getCurrentUser();
+            if (sessionUser && sessionUser.role === 'master_admin') {
+                syncSession(sessionUser);
+                return true;
+            }
+        }
+        return false;
     }
 
     function getCurrentMasterUser() {

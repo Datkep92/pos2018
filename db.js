@@ -1765,8 +1765,8 @@
                 var store = tx.objectStore(collection);
                 var req = store.delete(String(id));
                 req.onsuccess = function() {
-                    // Xóa cache query transactions SAU KHI IndexedDB đã xóa xong
-                    if (collection === 'transactions' && deletedDateKey) {
+                    // Xóa cache query transactions SAU KHI xóa xong; ngày cũ không có trong memoryCache nên deletedDateKey có thể null -> xóa toàn bộ cache ngày
+                    if (collection === 'transactions') {
                         _invalidateTxDateCache(deletedDateKey);
                         // Xóa luôn manager cache để realtime cập nhật big-value
                         if (typeof window._invalidateManagerCache === 'function') {
@@ -4526,6 +4526,7 @@ function initDatabase() {
     // ========== AUTH METHODS ==========
     
     function clearLocalData() {
+        _resetRemoteKeysSeen(); // đổi quán: bỏ key đã thấy của shop cũ, tránh xoá nhầm khách quán mới
         memoryCache = {};
         cacheVersion = {};
         syncMetaCache = {};
@@ -4919,6 +4920,10 @@ function initDatabase() {
     
     function logout() {
         currentUser = null;
+        // Xóa luôn trạng thái master trong master-config để không còn quyền master sau khi đăng xuất
+        if (typeof MASTER_CONFIG !== 'undefined' && MASTER_CONFIG && typeof MASTER_CONFIG.logout === 'function') {
+            try { MASTER_CONFIG.logout(); } catch(e) {}
+        }
         localStorage.removeItem('pos_session');
         localStorage.removeItem('pos_firebase_config');
         CURRENT_SHOP_ID = 'shop_default';
